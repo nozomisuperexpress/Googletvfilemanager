@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp" android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#16191F" android:pathData="M0,0h320v180h-320z" />
+    <path android:fillColor="#4C8DFF" android:pathData="M50,42h30l10,12h30v54h-70z" />
+    <path android:fillColor="#E9B850" android:pathData="M200,42h30l10,12h30v54h-70z" />
+    <path android:strokeColor="#E7E9ED" android:strokeWidth="6" android:fillColor="#00000000"
+        android:pathData="M140,75h40M168,63l12,12l-12,12" />
+    <!-- The words TV FILES drawn as strokes. -->
+    <path android:strokeColor="#E7E9ED" android:strokeWidth="5" android:fillColor="#00000000"
+        android:pathData="M74,128h20M84,128v28M100,128l9,28l9,-28M142,156v-28h16M142,141h13M168,128v28M180,128v28h15M222,128h-17v28h17M205,142h13M246,128h-16v14h16v14h-16" />
+</vector>

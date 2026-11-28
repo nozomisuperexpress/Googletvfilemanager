@@ -1,0 +1,46 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: APK (armeabi-v7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew assembleRelease
+      - run: cp app/build/outputs/apk/release/app-release.apk "TVFiles-1.0.${GITHUB_RUN_NUMBER}-armeabi-v7a.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TVFiles-apk
+          path: TVFiles-*.apk
+          if-no-files-found: error
+
+  # Runs beside the APK build, so it never delays the download.
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew testReleaseUnitTest

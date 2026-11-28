@@ -1,0 +1,64 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'app.tvfiles'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'app.tvfiles'
+        minSdk = 34
+        targetSdk = 34
+        // Rises with every GitHub build so a new APK installs over the old one.
+        versionCode = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+        versionName = "1.0.${versionCode}"
+        ndk {
+            abiFilters 'armeabi-v7a'
+        }
+    }
+
+    signingConfigs {
+        // A key kept in the repository so that every build can update the last one.
+        // It is for personal sideloading, not for publishing in a store.
+        sideload {
+            storeFile = file('sideload.keystore')
+            storePassword = 'android'
+            keyAlias = 'sideload'
+            keyPassword = 'android'
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.sideload
+            minifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds = false
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF', 'META-INF/DEPENDENCIES',
+                         'META-INF/LICENSE*', 'META-INF/NOTICE*']
+        }
+    }
+}
+
+dependencies {
+    implementation 'com.hierynomus:smbj:0.14.0'
+    implementation 'com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.03'
+    testImplementation 'junit:junit:4.13.2'
+}
