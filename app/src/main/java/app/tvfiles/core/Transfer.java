@@ -24,6 +24,7 @@ public final class Transfer {
     private final Progress progress;
     private final Result result = new Result();
     private Conflicts.Choice remembered;
+    private List<String> sources;
     private final byte[] buffer = new byte[256 * 1024];
 
     public Transfer(Fs from, Fs to, boolean move, Conflicts conflicts, Progress progress) {
@@ -35,6 +36,7 @@ public final class Transfer {
     }
 
     public Result run(List<String> sources, String destDir) {
+        this.sources = sources;
         try {
             if (!(move && from.id().equals(to.id()))) {
                 long total = 0;
@@ -152,6 +154,11 @@ public final class Transfer {
                 return true;
             } catch (IOException ignored) {
                 // Different volume: fall through to copy, verify, delete.
+                if (progress.totalBytes() < 0) {
+                    long total = progress.doneBytes();
+                    for (String s : sources) total += Tree.size(from, s, progress);
+                    progress.setTotal(total);
+                }
             }
         }
 

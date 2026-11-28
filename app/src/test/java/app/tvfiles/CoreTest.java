@@ -37,7 +37,7 @@ public class CoreTest {
     private final LocalFs fs = new LocalFs();
 
     /** The same files seen through a second connection, so renames and ids differ. */
-    private static final class OtherFs implements app.tvfiles.core.Fs {
+    private static class OtherFs implements app.tvfiles.core.Fs {
         private final LocalFs in = new LocalFs();
         @Override public String id() { return "other"; }
         @Override public List<Entry> list(String p) throws IOException { return in.list(p); }
@@ -105,6 +105,26 @@ public class CoreTest {
             assertFalse(new File(src, "a").exists());
             assertEquals("hello", read(new File(dst, "a/b/c.txt")));
         }
+    }
+
+    /** Behaves like a move between two volumes, where renaming fails. */
+    @Test public void moveThatCannotRenameReportsATotal() throws IOException {
+        File src = tmp.newFolder("src"), dst = tmp.newFolder("dst");
+        write(src, "a/one", "12345");
+        write(src, "b", "123");
+        OtherFs volumes = new OtherFs() {
+            @Override public void rename(String a, String b) throws IOException {
+                if (!new File(a).getName().endsWith(".part")) throw new IOException("cross-device");
+                super.rename(a, b);
+            }
+        };
+        Progress p = new Progress();
+        Transfer.Result r = new Transfer(volumes, volumes, true, always(Conflicts.Choice.SKIP), p)
+                .run(Arrays.asList(new File(src, "a").getPath(), new File(src, "b").getPath()), dst.getPath());
+        assertTrue(r.errors.toString(), r.errors.isEmpty());
+        assertEquals(8, p.totalBytes());
+        assertEquals(8, p.doneBytes());
+        assertEquals(0, src.list().length);
     }
 
     @Test public void skippedFilesSurviveAMove() throws IOException {

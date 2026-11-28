@@ -19,8 +19,11 @@ public final class Format {
         return String.format(Locale.US, v < 10 ? "%.1f %s" : "%.0f %s", v, units[u]);
     }
 
+    private static final ThreadLocal<SimpleDateFormat> DATE =
+            ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US));
+
     public static String date(long time) {
-        return time <= 0 ? "" : new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(time));
+        return time <= 0 ? "" : DATE.get().format(new Date(time));
     }
 
     public static String type(Entry e) {

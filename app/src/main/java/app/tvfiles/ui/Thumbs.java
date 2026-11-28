@@ -62,7 +62,7 @@ final class Thumbs {
     /** Returns the thumbnail if ready; otherwise loads it and runs done later. UI thread only. */
     Bitmap get(Fs fs, String path, Entry entry, int pixels, Runnable done) {
         int size = pixels <= 96 ? 96 : pixels <= 192 ? 192 : 384;
-        String key = fs.identity(path) + "\n" + entry.size + "\n" + entry.modified + "\n" + size;
+        String key = fs.id() + "\n" + path + "\n" + entry.size + "\n" + entry.modified + "\n" + size;
         Bitmap ready = memory.get(key);
         if (ready != null || failed.contains(key) || !waiting.add(key)) return ready;
         ThreadPoolExecutor pool = LocalFs.ID.equals(fs.id()) ? local : network;
