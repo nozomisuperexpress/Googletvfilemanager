@@ -100,6 +100,8 @@ final class CompareMode {
     boolean on() { return on; }
 
     void toggle() {
+        // Comparing needs two folders side by side.
+        if (!on) host.beforeCompare();
         on = !on;
         differencesOnly = false;
         known.clear();
@@ -118,6 +120,7 @@ final class CompareMode {
         }
         host.redraw();
         host.compareToggled();
+        if (!on) host.afterCompare();
     }
 
     private void stopWalking() {

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TV Files</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<div id="login" class="hidden">
+  <form id="loginForm" class="card">
+    <h1>TV Files</h1>
+    <p id="loginName"></p>
+    <label for="pin">PIN shown on the TV</label>
+    <input id="pin" inputmode="numeric" autocomplete="off" maxlength="12">
+    <p id="loginError" class="error"></p>
+    <button type="submit" class="primary">Sign in</button>
+    <p class="note">The connection isn't encrypted. Use this on your home network only.</p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <strong id="title">TV Files</strong>
+    <span class="grow"></span>
+    <label class="check"><input type="checkbox" id="showHidden"> Hidden files</label>
+    <input id="filter" type="search" placeholder="Filter this folder">
+    <button id="signOut">Sign out</button>
+  </header>
+
+  <div id="toolbar">
+    <button data-do="up" title="Up one folder (Backspace)">Up</button>
+    <button data-do="refresh" title="Refresh (F5)">Refresh</button>
+    <span class="sep"></span>
+    <button data-do="newFolder">New folder</button>
+    <button data-do="uploadFiles" class="primary">Upload files</button>
+    <button data-do="uploadFolder" class="primary">Upload folder</button>
+    <button data-do="download">Download</button>
+    <span class="sep"></span>
+    <button data-do="cut" title="Ctrl+X">Cut</button>
+    <button data-do="copy" title="Ctrl+C">Copy</button>
+    <button data-do="paste" title="Ctrl+V">Paste</button>
+    <button data-do="rename" title="F2">Rename</button>
+    <button data-do="extract">Extract</button>
+    <button data-do="delete" class="danger" title="Delete. Shift+Delete removes permanently">Delete</button>
+  </div>
+
+  <div id="middle">
+    <nav id="drives"></nav>
+    <main id="main">
+      <div id="crumbs"></div>
+      <div id="scroll" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <th class="tick"><input type="checkbox" id="tickAll" aria-label="Select all"></th>
+              <th data-sort="name">Name</th>
+              <th data-sort="size" class="right">Size</th>
+              <th data-sort="type" class="type">Type</th>
+              <th data-sort="modified" class="when">Modified</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <p id="empty" class="hidden"></p>
+      </div>
+      <footer id="status"></footer>
+    </main>
+  </div>
+</div>
+
+<div id="activity"></div>
+<div id="menu" class="hidden"></div>
+<div id="toast" class="hidden"></div>
+<div id="dialogBack" class="hidden"><form id="dialog" class="card"></form></div>
+<div id="viewer" class="hidden">
+  <div class="bar">
+    <span id="viewerName" class="grow"></span>
+    <button id="viewerPrevious">Previous</button>
+    <button id="viewerNext">Next</button>
+    <button id="viewerDownload">Download</button>
+    <button id="viewerClose">Close</button>
+  </div>
+  <div class="picture"><img id="viewerImage" alt=""></div>
+</div>
+<div id="dropHint" class="hidden"></div>
+
+<input type="file" id="pickFiles" multiple class="hidden">
+<input type="file" id="pickFolder" webkitdirectory class="hidden">
+
+<script src="/app.js"></script>
+</body>
+</html>

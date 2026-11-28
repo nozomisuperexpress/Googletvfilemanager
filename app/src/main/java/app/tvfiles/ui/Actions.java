@@ -36,6 +36,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -199,6 +201,9 @@ final class Actions {
         boolean background = pane.tab().selection.count() == 0;
         MenuList m = build(pane, background, host.mouseInUse());
         m.divider();
+        boolean single = host.single();
+        m.add(single ? R.drawable.ic_panes : R.drawable.ic_tabs, single ? "Two panes" : "Tabs only view",
+                () -> host.setSingle(!single)).shortcut("Ctrl+D");
         m.add(R.drawable.ic_compare, host.compare().on() ? "Stop comparing" : "Compare panes",
                 host.compare()::toggle).shortcut("Ctrl+E");
         m.add(R.drawable.ic_quit, "Quit TV Files", host::quit).shortcut("Ctrl+Q");
@@ -253,10 +258,17 @@ final class Actions {
         m.add(R.drawable.ic_paste, "Paste", () -> pasteInto(into)).shortcut("Ctrl+V")
                 .enabled(canPaste(into));
         m.divider();
-        m.add(R.drawable.ic_move_other, "Move to other pane", () -> transfer(items, other, true))
-                .enabled(otherUsable);
-        m.add(R.drawable.ic_copy_other, "Copy to other pane", () -> transfer(items, other, false))
-                .enabled(otherUsable);
+        if (host.single()) {
+            MenuList move = tabChoices(pane, folder, to -> transfer(items, to, true));
+            m.sub(R.drawable.ic_move_other, "Move to tab", move).enabled(!move.items.isEmpty());
+            MenuList copy = tabChoices(pane, folder, to -> transfer(items, to, false));
+            m.sub(R.drawable.ic_copy_other, "Copy to tab", copy).enabled(!copy.items.isEmpty());
+        } else {
+            m.add(R.drawable.ic_move_other, "Move to other pane", () -> transfer(items, other, true))
+                    .enabled(otherUsable);
+            m.add(R.drawable.ic_copy_other, "Copy to other pane", () -> transfer(items, other, false))
+                    .enabled(otherUsable);
+        }
         m.sub(R.drawable.ic_send, "Send with LocalSend", sendMenu(items));
         m.divider();
         Entry renamed = one || cursor == null ? first : cursor;
@@ -291,9 +303,32 @@ final class Actions {
                 .enabled(!Virtual.isTrash(folder));
         m.add(R.drawable.ic_new_folder, "Extract to a new folder",
                 () -> extract(archives, here ? folder : null, true)).enabled(!Virtual.isTrash(folder));
-        m.add(R.drawable.ic_copy_other, "Extract to other pane (" + places().title(other) + ")",
-                () -> extract(archives, other, false))
-                .enabled(!Virtual.isVirtual(other) && !Virtual.insideTrash(other));
+        if (host.single()) {
+            MenuList into = tabChoices(pane, folder, to -> extract(archives, to, false));
+            m.sub(R.drawable.ic_copy_other, "Extract to tab", into).enabled(!into.items.isEmpty());
+        } else {
+            m.add(R.drawable.ic_copy_other, "Extract to other pane (" + places().title(other) + ")",
+                    () -> extract(archives, other, false))
+                    .enabled(!Virtual.isVirtual(other) && !Virtual.insideTrash(other));
+        }
+    }
+
+    /** The other open tabs, as places to send something. */
+    private MenuList tabChoices(PaneView pane, Loc except, Consumer<Loc> chosen) {
+        List<Loc> folders = pane.tabFolders(except);
+        List<String> titles = new ArrayList<>();
+        for (Loc loc : folders) titles.add(places().title(loc));
+        MenuList m = new MenuList();
+        for (int i = 0; i < folders.size(); i++) {
+            Loc loc = folders.get(i);
+            String title = titles.get(i);
+            // Folders of the same name are told apart by what they are in.
+            if (Collections.frequency(titles, title) > 1 && !places().isRoot(loc)) {
+                title += "  (in " + places().title(places().parent(loc)) + ")";
+            }
+            m.add(R.drawable.ic_folder, title, () -> chosen.accept(loc));
+        }
+        return m;
     }
 
     private MenuList folderMenu(PaneView pane, boolean popup) {
@@ -318,8 +353,10 @@ final class Actions {
         Undo.Step last = app().undo().peek();
         m.add(R.drawable.ic_undo, last == null ? "Undo" : "Undo: " + shorten(last.title()), this::undo)
                 .shortcut("Ctrl+Z").enabled(last != null);
-        m.add(R.drawable.ic_copy_other, "Show this folder in other pane",
-                () -> host.other(pane).navigate(folder, null));
+        if (!host.single()) {
+            m.add(R.drawable.ic_copy_other, "Show this folder in other pane",
+                    () -> host.other(pane).navigate(folder, null));
+        }
         m.divider();
         m.add(R.drawable.ic_info, "Properties", () -> properties(folder, new ArrayList<>()))
                 .enabled(real);
@@ -372,7 +409,9 @@ final class Actions {
         m.add(R.drawable.ic_close, "Close tab", () -> pane.close(index)).shortcut("Ctrl+W")
                 .enabled(pane.tabCount() > 1);
         m.add("Close other tabs", () -> pane.closeOthers(index)).enabled(pane.tabCount() > 1);
-        m.add(R.drawable.ic_copy_other, "Open in other pane", () -> host.other(pane).newTab(loc));
+        if (!host.single()) {
+            m.add(R.drawable.ic_copy_other, "Open in other pane", () -> host.other(pane).newTab(loc));
+        }
         host.showMenu(m, places().title(loc));
     }
 
@@ -990,8 +1029,16 @@ final class Actions {
                 + "In details view, drag a name to move it and drag column edges to resize.\n\n"
                 + "KEYBOARD\n"
                 + "Ctrl+C, X, V, Z, A, F, T, W.  Ctrl+Shift+N new folder.  F2 rename.  F5 refresh.\n"
-                + "Ctrl+E compare the panes.  Ctrl+Q quit.\n"
+                + "Ctrl+D tabs only or two panes.  Ctrl+E compare the panes.  Ctrl+Q quit.\n"
                 + "Del trash, Shift+Del delete.  Alt+Enter properties.  Backspace up.  Alt+arrows back and\n"
-                + "forward.  Tab switches panes.  Type to jump to a name.");
+                + "forward.  Tab switches panes (tabs in the tabs-only view).  Ctrl+Tab next tab.\n"
+                + "Type to jump to a name.\n\n"
+                + "TABS ONLY VIEW\n"
+                + "The toolbar button beside details view switches.  Drop files on a tab to move them;\n"
+                + "pause over a tab to open it.  Drag a folder onto + for a new tab.  With a remote,\n"
+                + "hold OK and choose Move to tab or Copy to tab.\n\n"
+                + "SHARE TO PC\n"
+                + "Turn it on in the sidebar, then type the address and PIN shown into the web browser\n"
+                + "on your computer.");
     }
 }

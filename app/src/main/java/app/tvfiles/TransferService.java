@@ -14,7 +14,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import app.tvfiles.ui.MainActivity;
 
-/** Keeps the process, CPU and Wi-Fi awake during transfers or background receiving. */
+/** Keeps the process, CPU and Wi-Fi awake during transfers, sharing or background receiving. */
 public final class TransferService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wake;
@@ -22,7 +22,8 @@ public final class TransferService extends Service {
 
     private final Runnable check = new Runnable() {
         @Override public void run() {
-            boolean busy = !App.get().jobs().active().isEmpty();
+            // A computer may start using the shared page at any moment, so stay reachable.
+            boolean busy = !App.get().jobs().active().isEmpty() || App.get().web().on();
             hold(busy);
             if (!busy && !App.get().settings().background()) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -52,7 +53,7 @@ public final class TransferService extends Service {
         Notification notification = new Notification.Builder(this, "transfers")
                 .setSmallIcon(R.drawable.ic_notify)
                 .setContentTitle("TV Files")
-                .setContentText("Transferring or ready to receive")
+                .setContentText("Transferring, sharing or ready to receive")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();

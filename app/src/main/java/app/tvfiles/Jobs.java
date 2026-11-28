@@ -53,10 +53,13 @@ public final class Jobs {
         return out;
     }
 
-    public void run(String title, Work work) { start(files, title, work); }
+    public Job run(String title, Work work) { return start(files, title, work); }
+
+    /** Says that files changed outside a job, so the screen refreshes. */
+    public synchronized void touch() { generation++; }
     public void runNetwork(String title, Work work) { start(network, title, work); }
 
-    private void start(ExecutorService executor, String title, Work work) {
+    private Job start(ExecutorService executor, String title, Work work) {
         Job job = external(title);
         job.running = false;
         executor.execute(() -> {
@@ -74,6 +77,7 @@ public final class Jobs {
             }
             job.finish(summary);
         });
+        return job;
     }
 
     /** A job driven by someone else, who must call finish. */

@@ -19,6 +19,10 @@ final class Tab {
     static final int SIZE = 0, TYPE = 1, DATE = 2, PLACE = 3;
 
     Loc loc;
+    /** Which pane it belongs to, remembered while all tabs share one in the tabs-only view. */
+    int side;
+    /** Larger for tabs shown more recently. */
+    long seen;
     boolean grid = true;
     int iconDp = 80;
     Sorter.Key sort = Sorter.Key.NAME;
@@ -43,6 +47,7 @@ final class Tab {
 
     Tab copy(Loc at) {
         Tab t = new Tab(at);
+        t.side = side;
         t.grid = grid;
         t.iconDp = iconDp;
         t.sort = sort;
@@ -56,12 +61,13 @@ final class Tab {
         Loc keep = Virtual.isSearch(loc) ? Virtual.base(loc) : loc;
         List<Object> columns = new ArrayList<>();
         for (int w : widths) columns.add(w);
-        return Json.map("loc", keep.toString(), "grid", grid, "icon", iconDp,
+        return Json.map("loc", keep.toString(), "side", side, "grid", grid, "icon", iconDp,
                 "sort", sort.name(), "asc", ascending, "columns", columns);
     }
 
     static Tab restore(Map<String, Object> m, Loc fallback) {
         Tab t = new Tab(Loc.parse(Json.string(m, "loc", null), fallback));
+        t.side = Json.number(m, "side", 0) == 1 ? 1 : 0;
         t.grid = !Boolean.FALSE.equals(m.get("grid"));
         t.iconDp = (int) Math.max(ICON_SIZES[0],
                 Math.min(ICON_SIZES[ICON_SIZES.length - 1], Json.number(m, "icon", 80)));

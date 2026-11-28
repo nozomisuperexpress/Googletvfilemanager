@@ -26,11 +26,15 @@ import app.tvfiles.core.Loc;
 import app.tvfiles.core.Virtual;
 import app.tvfiles.localsend.Device;
 import app.tvfiles.smb.ShareList;
+import app.tvfiles.web.WebServer;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.Socket;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -549,6 +553,8 @@ public final class Smoke extends Instrumentation {
             loaded(activity.activePane());
             check(activity.activePane().tab().error == null, String.valueOf(activity.activePane().tab().error));
         });
+        step("tabs only view: one pane, drag onto tabs, and back", this::tabsOnly);
+        step("Share to PC: sign in, upload, extract, delete and stop", this::shareToPc);
         step("Quit closes the app, and it opens again", () -> {
             Activity old = activity;
             ui(() -> {
@@ -623,6 +629,234 @@ public final class Smoke extends Instrumentation {
         waitFor("compare off", () -> !activity.compare().on() && has(first, "same.txt"));
         show(leftPane, left);
         show(rightPane, right);
+    }
+
+    private void tabsOnly() throws Exception {
+        PaneView first = ui(() -> origin2(leftPane) < origin2(rightPane) ? leftPane : rightPane);
+        PaneView second = ui(() -> activity.other(first));
+        // Folders of this step's own, so earlier steps can't change what is in them.
+        File here = new File(base, "tabs-here");
+        File there = new File(base, "tabs-there");
+        check(new File(here, "Folder").mkdirs() && there.mkdirs(), "setup");
+        write(new File(here, "a.txt"), "a");
+        write(new File(here, "c.txt"), "c");
+        show(first, here);
+        show(second, there);
+        int mine = ui(first::tabCount);
+        int theirs = ui(second::tabCount);
+        int narrow = ui(first::getWidth);
+        click(inside(first.files, 0.9f, 0.9f));
+        click(center((View) field(first, "layoutButton")));
+        waitFor("one pane", () -> activity.single() && !second.isShown() && first.getWidth() > narrow * 3 / 2);
+        check(ui(first::tabCount) == mine + theirs, "tabs were lost");
+        loaded(first);
+        check(ui(() -> first.tab().loc.path.equals(here.getPath())), "a different tab is showing");
+
+        // Letting go on a tab moves the files into its folder.
+        int home = ui(first::currentTab);
+        drag(item(first, "c.txt"), tabChip(first, there), 0);
+        waitFor("moved onto the tab", () -> new File(there, "c.txt").isFile() && !new File(here, "c.txt").exists());
+        check(ui(() -> first.currentTab() == home), "a quick drop should not switch tabs");
+        settle();
+        key(KeyEvent.KEYCODE_Z, CTRL);
+        waitFor("undone", () -> new File(here, "c.txt").isFile());
+        settle();
+
+        // Resting on a tab opens it, and the files can be dropped inside.
+        int[] from = item(first, "c.txt");
+        int[] chip = tabChip(first, there);
+        SystemClock.sleep(500);
+        long down = SystemClock.uptimeMillis();
+        mouse(down, MotionEvent.ACTION_DOWN, from[0], from[1], MotionEvent.BUTTON_PRIMARY, 0);
+        glide(down, from, chip);
+        waitFor("the tab to open", () -> first.tab().loc.path.equals(there.getPath()) && !first.tab().loading);
+        SystemClock.sleep(500);
+        int[] below = inside(first.files, 0.6f, 0.85f);
+        glide(down, chip, below);
+        mouse(down, MotionEvent.ACTION_UP, below[0], below[1], 0, 0);
+        waitFor("dropped in the opened tab", () -> new File(there, "c.txt").isFile());
+        settle();
+        key(KeyEvent.KEYCODE_Z, CTRL);
+        waitFor("undone again", () -> new File(here, "c.txt").isFile());
+        settle();
+        ui(() -> {
+            first.select(home);
+            return null;
+        });
+        loaded(first);
+
+        // A folder dropped on + opens in a new tab.
+        clear(first);
+        int before = ui(first::tabCount);
+        View row = (View) field(first, "tabRow");
+        View add = ui(() -> ((ViewGroup) row).getChildAt(before));
+        drag(item(first, "Folder"), center(add), 0);
+        waitFor("new tab", () -> first.tabCount() == before + 1 && first.tab().loc.path.endsWith("/Folder"));
+        check(new File(here, "Folder").isDirectory(), "the folder moved");
+        ui(() -> {
+            first.close(first.currentTab());
+            first.select(home);
+            return null;
+        });
+        loaded(first);
+
+        int tab = ui(first::currentTab);
+        key(KeyEvent.KEYCODE_TAB, 0);
+        waitFor("the next tab", () -> first.currentTab() != tab);
+        ui(() -> {
+            first.select(home);
+            return null;
+        });
+        loaded(first);
+
+        cursor(first, "a.txt");
+        hold(KeyEvent.KEYCODE_DPAD_CENTER, 2700);
+        waitFor("a dialog", () -> !activity.hasWindowFocus());
+        check(findText("Copy to tab") != null, "the menu has no Copy to tab");
+        check(findText("other pane") == null, "the menu still offers the other pane");
+        pressItem("Copy to tab");
+        waitForText("tabs-there");
+        pressItem("tabs-there");
+        waitFor("copied to the tab", () -> new File(there, "a.txt").isFile());
+        settle();
+        check(new File(there, "a.txt").delete(), "cleanup");
+
+        // Comparing borrows a second pane.
+        key(KeyEvent.KEYCODE_E, CTRL);
+        waitFor("two panes to compare", () -> activity.compare().on() && !activity.single() && second.isShown());
+        loaded(first);
+        loaded(second);
+        key(KeyEvent.KEYCODE_E, CTRL);
+        waitFor("one pane again", () -> !activity.compare().on() && activity.single() && !second.isShown());
+        check(ui(first::tabCount) == mine + theirs, "comparing lost tabs");
+
+        key(KeyEvent.KEYCODE_D, CTRL);
+        waitFor("two panes", () -> !activity.single() && second.isShown());
+        check(ui(() -> first.tabCount() == mine && second.tabCount() == theirs),
+                "tabs went to the wrong sides: " + first.tabCount() + " and " + second.tabCount());
+        show(leftPane, left);
+        show(rightPane, right);
+    }
+
+    /** Where the tab showing a folder is on the screen. */
+    private int[] tabChip(PaneView pane, File folder) throws Exception {
+        View row = (View) field(pane, "tabRow");
+        View chip = ui(() -> {
+            for (int i = 0; i < pane.tabCount(); i++) {
+                if (i != pane.currentTab() && pane.tabLoc(i).path.equals(folder.getPath())) {
+                    return ((ViewGroup) row).getChildAt(i);
+                }
+            }
+            return null;
+        });
+        check(chip != null, "no tab for " + folder.getName());
+        return center(chip);
+    }
+
+    private void shareToPc() throws Exception {
+        File pc = new File(base, "pc");
+        check(pc.mkdirs(), "setup");
+        try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(new File(pc, "sent.zip")))) {
+            for (String name : new String[] {"top.txt", "dir/deep.txt"}) {
+                zip.putNextEntry(new ZipEntry(name));
+                zip.write(name.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        File locked = new File(base, "secret.7z");
+        if (locked.isFile()) {
+            java.nio.file.Files.copy(locked.toPath(), new File(pc, "locked.7z").toPath());
+        }
+        show(leftPane, pc);
+        ui(() -> {
+            ShareScreen.open(activity);
+            return null;
+        });
+        waitForText("Turn on");
+        pressText("Turn on");
+        waitFor("sharing", () -> App.get().web().on());
+        waitForText("Then enter this PIN");
+        WebServer server = App.get().web().server();
+        int port = server.port();
+
+        check(web(port, "GET", "/", null, null).contains("<title>TV Files</title>"), "no page");
+        check(web(port, "GET", "/app.js", null, null).contains("use strict"), "no script");
+        check(web(port, "GET", "/api/roots", null, null).startsWith("HTTP/1.1 401"), "open to anyone");
+        String reply = web(port, "POST", "/api/login", null, "{\"pin\":\"" + server.pin() + "\"}");
+        int at = reply.indexOf("tvfiles=");
+        check(at > 0, "sign-in failed: " + reply);
+        String cookie = reply.substring(at, reply.indexOf(';', at));
+        reply = web(port, "GET", "/api/roots", cookie, null);
+        check(reply.contains("/storage/emulated/0"), "no storage listed: " + reply);
+
+        reply = web(port, "PUT", "/api/upload?dir=" + encode(pc) + "&name=web%2Fup.txt&conflict=keep",
+                cookie, "from the browser");
+        check(new File(pc, "web/up.txt").length() == 16, "upload failed: " + reply);
+        waitFor("the TV to show it", () -> has(leftPane, "web"));
+
+        webJob(port, cookie, "/api/extract",
+                "{\"path\":\"" + pc.getPath() + "/sent.zip\",\"newFolder\":true}");
+        check(new File(pc, "sent/dir/deep.txt").isFile(), "not extracted");
+        if (locked.isFile()) {
+            String path = "{\"path\":\"" + pc.getPath() + "/locked.7z\",\"newFolder\":true";
+            String state = webJob(port, cookie, "/api/extract", path + "}");
+            check(state.contains("\"needsPassword\":true"), "no password question: " + state);
+            check(!new File(pc, "locked").exists(), "an empty folder was left behind");
+            state = webJob(port, cookie, "/api/extract", path + ",\"password\":\"wrong\"}");
+            check(state.contains("\"needsPassword\":true"), "a wrong password was taken: " + state);
+            state = webJob(port, cookie, "/api/extract", path + ",\"password\":\"secret\"}");
+            check(new File(pc, "locked/inside.txt").isFile(), "7z not extracted: " + state);
+        }
+        webJob(port, cookie, "/api/delete", "{\"paths\":[\"" + pc.getPath() + "/web\"]}");
+        check(!new File(pc, "web").exists(), "not deleted");
+        settle();
+
+        pressText("Stop sharing");
+        waitFor("sharing off", () -> !App.get().web().on() && activity.hasWindowFocus());
+        try {
+            web(port, "GET", "/", null, null);
+            throw new AssertionError("still answering after sharing stopped");
+        } catch (IOException expected) {
+            // Nothing is listening.
+        }
+        show(leftPane, left);
+    }
+
+    private static String encode(File file) throws IOException {
+        return URLEncoder.encode(file.getPath(), "UTF-8");
+    }
+
+    /** Starts work through the page's interface and returns its final state. */
+    private static String webJob(int port, String cookie, String path, String json) throws Exception {
+        String reply = web(port, "POST", path, cookie, json);
+        int at = reply.indexOf("\"task\":\"");
+        check(at > 0, "no task: " + reply);
+        String id = reply.substring(at + 8, reply.indexOf('"', at + 8));
+        for (int i = 0; i < 100; i++) {
+            String state = web(port, "GET", "/api/task?id=" + id, cookie, null);
+            if (state.contains("\"finished\":true")) return state;
+            SystemClock.sleep(200);
+        }
+        throw new AssertionError("the work never finished");
+    }
+
+    /** One request, as a browser would send it; the reply includes its headers. */
+    private static String web(int port, String method, String target, String cookie, String body)
+            throws IOException {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(20000);
+            byte[] data = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
+            String head = method + " " + target + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n"
+                    + "X-TVFiles: 1\r\nContent-Length: " + data.length + "\r\n"
+                    + (cookie == null ? "" : "Cookie: " + cookie + "\r\n") + "\r\n";
+            socket.getOutputStream().write(head.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().write(data);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = socket.getInputStream().read(buffer)) != -1) out.write(buffer, 0, n);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private static int origin2(View view) {
@@ -767,6 +1001,12 @@ public final class Smoke extends Instrumentation {
             }
             SystemClock.sleep(600);
         }
+        ui(() -> {
+            if (activity.single()) activity.setSingle(false);
+            App.get().web().stop();
+            activity.sharingChanged();
+            return null;
+        });
         if (leftPane.renaming()) {
             ui(() -> {
                 leftPane.endRename(false);

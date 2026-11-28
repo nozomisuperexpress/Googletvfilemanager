@@ -42,9 +42,13 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** One side of the screen: its tabs, toolbar, folder path, column headings and file view. */
+/**
+ * One side of the screen: its tabs, toolbar, folder path, column headings and file view. In the
+ * tabs-only view the first one fills the width and holds every tab.
+ */
 final class PaneView extends LinearLayout {
     private static final ExecutorService LOADER = Executors.newCachedThreadPool();
+    private static long shownCount;
 
     private final MainActivity host;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -54,6 +58,9 @@ final class PaneView extends LinearLayout {
     private final LinearLayout tabRow;
     private final HorizontalScrollView tabScroll;
     private final ImageView back, forward, up, newFolder, delete, iconsView, detailsView, search, trash;
+    private final ImageView layoutButton;
+    private final List<ImageView> buttons = new ArrayList<>();
+    private ImageView addTab;
     private ImageView lastToolbar;
     private final LinearLayout crumbRow;
     private final HorizontalScrollView crumbScroll;
@@ -107,6 +114,8 @@ final class PaneView extends LinearLayout {
         iconsView.setBackground(toggleBackground());
         detailsView = tool(bar, R.drawable.ic_list, "Details view", () -> setGrid(false));
         detailsView.setBackground(toggleBackground());
+        // Its picture is of the view it changes to.
+        layoutButton = tool(bar, R.drawable.ic_tabs, "Tabs only view", () -> host.setSingle(!host.single()));
         divider(bar);
         search = tool(bar, R.drawable.ic_search, "Search", () -> host.actions().search(this));
         tool(bar, R.drawable.ic_sort, "Sort", () -> host.actions().sortMenu(this));
@@ -152,6 +161,7 @@ final class PaneView extends LinearLayout {
             action.run();
         });
         bar.addView(button[0], new LayoutParams(0, Ui.dp(getContext(), 30), 1));
+        buttons.add(button[0]);
         return button[0];
     }
 
@@ -188,6 +198,98 @@ final class PaneView extends LinearLayout {
 
     /** The storage of the folder shown, or null for gathered lists and removed shares. */
     Fs fs() { return App.get().places().fs(tab().loc.fs); }
+
+    /** Fits the toolbar and tabs to one pane across the screen, or two side by side. */
+    void arrange(boolean single) {
+        for (ImageView b : buttons) {
+            // Buttons stretched across the whole screen would be far apart.
+            LayoutParams p = (LayoutParams) b.getLayoutParams();
+            p.width = single ? Ui.dp(getContext(), 38) : 0;
+            p.weight = single ? 0 : 1;
+            b.setLayoutParams(p);
+        }
+        String label = single ? "Two panes" : "Tabs only view";
+        layoutButton.setImageResource(single ? R.drawable.ic_panes : R.drawable.ic_tabs);
+        layoutButton.setContentDescription(label);
+        layoutButton.setTooltipText(label);
+        rebuildTabs();
+    }
+
+    /** Takes in the other pane's tabs, for the tabs-only view. */
+    void merge(PaneView from, boolean showTheirs) {
+        endRename(true);
+        from.endRename(true);
+        for (Tab t : tabs) t.side = 0;
+        Tab shown = showTheirs ? from.tab() : tab();
+        for (Tab t : from.tabs) {
+            t.side = 1;
+            tabs.add(t);
+        }
+        // A pane always has a tab, even while it is out of sight.
+        from.tabs.clear();
+        from.tabs.add(shown.copy(shown.loc));
+        from.current = 0;
+        current = tabs.indexOf(shown);
+        rebuild();
+        reload();
+    }
+
+    /**
+     * Gives each pane its own tabs again; the one in view stays in view. Returns true if that
+     * is now in the other pane.
+     */
+    boolean split(PaneView right) {
+        endRename(true);
+        Tab shown = tab();
+        List<Tab> first = new ArrayList<>();
+        List<Tab> second = new ArrayList<>();
+        for (Tab t : tabs) (t.side == 0 ? first : second).add(t);
+        List<Tab> mine = shown.side == 0 ? first : second;
+        List<Tab> theirs = shown.side == 0 ? second : first;
+        if (theirs.isEmpty()) {
+            // The empty side gets the tab seen before this one, or a copy of this one.
+            Tab give = latest(mine, shown);
+            if (give != null) mine.remove(give);
+            else give = shown.copy(shown.loc);
+            give.side = 1 - shown.side;
+            theirs.add(give);
+        }
+        adopt(first, shown.side == 0 ? shown : latest(first, null));
+        right.adopt(second, shown.side == 1 ? shown : latest(second, null));
+        return shown.side == 1;
+    }
+
+    private static Tab latest(List<Tab> list, Tab except) {
+        Tab best = null;
+        for (Tab t : list) if (t != except && (best == null || t.seen > best.seen)) best = t;
+        return best;
+    }
+
+    private void adopt(List<Tab> list, Tab shown) {
+        tabs.clear();
+        tabs.addAll(list);
+        current = tabs.indexOf(shown);
+        rebuild();
+        reload();
+    }
+
+    /** The folders open in tabs, other than the one given, that files can be put into. */
+    List<Loc> tabFolders(Loc except) {
+        List<Loc> out = new ArrayList<>();
+        for (Tab t : tabs) {
+            if (!Virtual.isVirtual(t.loc) && !Virtual.insideTrash(t.loc) && !t.loc.equals(except)
+                    && !out.contains(t.loc)) {
+                out.add(t.loc);
+            }
+        }
+        return out;
+    }
+
+    /** Moves along the tabs, going round at the ends. */
+    void cycle(int step) {
+        if (tabs.size() > 1) select(Math.floorMod(current + step, tabs.size()));
+        files.requestFocus();
+    }
 
     void restore(Map<String, Object> saved) {
         Loc home = App.get().places().home();
@@ -260,6 +362,30 @@ final class PaneView extends LinearLayout {
 
     boolean trashAt(float rawX, float rawY) { return contains(trash, rawX, rawY); }
 
+    boolean addTabAt(float rawX, float rawY) {
+        return contains(tabScroll, rawX, rawY) && contains(addTab, rawX, rawY);
+    }
+
+    void showDropAddTab(boolean on) {
+        addTab.setSelected(on);
+        if (on) addTab.setColorFilter(Ui.DROP);
+        else addTab.clearColorFilter();
+    }
+
+    /** Scrolls the tabs while something is dragged near either end of them. */
+    boolean autoScrollTabs(float rawX, float rawY) {
+        if (!contains(tabScroll, rawX, rawY)) return false;
+        int[] at = new int[2];
+        tabScroll.getLocationOnScreen(at);
+        float x = rawX - at[0];
+        int edge = Ui.dp(getContext(), 36);
+        int step = x < edge ? -1 : x > tabScroll.getWidth() - edge ? 1 : 0;
+        if (step == 0) return false;
+        int before = tabScroll.getScrollX();
+        tabScroll.scrollTo(before + step * Ui.dp(getContext(), 8), 0);
+        return tabScroll.getScrollX() != before;
+    }
+
     boolean deleteAt(float rawX, float rawY) { return contains(delete, rawX, rawY); }
 
     static boolean contains(View v, float rawX, float rawY) {
@@ -324,7 +450,7 @@ final class PaneView extends LinearLayout {
             chip.addView(folder, new LayoutParams(Ui.dp(c, 14), Ui.dp(c, 14)));
             TextView name = Ui.text(c, App.get().places().title(tabs.get(i).loc), 12,
                     selected ? Ui.TEXT : Ui.DIM);
-            name.setMaxWidth(Ui.dp(c, 110));
+            name.setMaxWidth(Ui.dp(c, host.single() ? 180 : 110));
             name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             name.setPadding(Ui.dp(c, 5), 0, Ui.dp(c, 4), 0);
             chip.addView(name);
@@ -343,8 +469,8 @@ final class PaneView extends LinearLayout {
             p.topMargin = selected ? 0 : Ui.dp(c, 3);
             tabRow.addView(chip, p);
         }
-        ImageView add = Ui.icon(c, R.drawable.ic_add, "New tab", () -> newTab());
-        tabRow.addView(add, new LayoutParams(Ui.dp(c, 26), Ui.dp(c, 24)));
+        addTab = Ui.icon(c, R.drawable.ic_add, "New tab", () -> newTab());
+        tabRow.addView(addTab, new LayoutParams(Ui.dp(c, 26), Ui.dp(c, 24)));
         if (focused >= 0) {
             View again = tabRow.getChildAt(Math.min(focused, tabRow.getChildCount() - 1));
             main.post(again::requestFocus);
@@ -385,6 +511,7 @@ final class PaneView extends LinearLayout {
 
     /** Refreshes everything that depends on the current tab. */
     private void rebuild() {
+        tab().seen = ++shownCount;
         rebuildTabs();
         rebuildCrumbs();
         Tab t = tab();

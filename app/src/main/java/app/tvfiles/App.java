@@ -15,6 +15,7 @@ public final class App extends Application {
     private Places places;
     private Jobs jobs;
     private LocalShare share;
+    private WebShare web;
     private final Undo undo = new Undo();
     private volatile int undoOffers;
     private List<Loc> clipboard = new ArrayList<>();
@@ -26,6 +27,7 @@ public final class App extends Application {
     public Places places() { return places; }
     public Jobs jobs() { return jobs; }
     public LocalShare share() { return share; }
+    public WebShare web() { return web; }
     public boolean visible() { return started > 0; }
 
     public Undo undo() { return undo; }
@@ -35,6 +37,7 @@ public final class App extends Application {
     /** Stops everything that would otherwise carry on after the screen has closed. */
     public void quit() {
         for (Jobs.Job job : jobs.active()) job.cancel();
+        web.stop();
         share.shutdown();
         places.forgetAll();
         stopService(new Intent(this, TransferService.class));
@@ -61,6 +64,7 @@ public final class App extends Application {
         places = new Places(this, settings);
         jobs = new Jobs(this);
         share = new LocalShare(this);
+        web = new WebShare(this);
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override public void onActivityStarted(Activity a) {
                 share.resume();

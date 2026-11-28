@@ -56,6 +56,10 @@ public final class MainActivity extends Activity {
     private LocalSendScreen localSend;
     private MenuOverlay menus;
     private CompareMode compare;
+    /** The tabs-only view: the first pane across the whole width, holding every tab. */
+    private boolean single;
+    /** Set while comparing has split the tabs-only view in two. */
+    private boolean singleAfterCompare;
 
     private LinearLayout jobBar;
     private TextView jobText;
@@ -83,6 +87,10 @@ public final class MainActivity extends Activity {
     private PaneView dragSource;
     private PaneView dragOver;
     private float dragX, dragY;
+    private boolean dragFolders;
+    /** The tab the drag is resting on, which opens after a moment. */
+    private PaneView springPane;
+    private int springTab = -1;
 
     private final BroadcastReceiver mounts = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -99,6 +107,19 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private static final long SPRING_MS = 700;
+
+    private final Runnable spring = () -> {
+        if (dragItems == null || springPane == null || springTab >= springPane.tabCount()) return;
+        springPane.select(springTab);
+        springPane = null;
+        springTab = -1;
+        // The highlight follows once the new folder has been laid out.
+        handler.postDelayed(() -> {
+            if (dragItems != null) refreshDrag(meta);
+        }, 60);
+    };
+
     private final Runnable dragScroll = new Runnable() {
         @Override public void run() {
             if (dragItems == null) return;
@@ -107,6 +128,7 @@ public final class MainActivity extends Activity {
                 dragOver.files.getLocationOnScreen(at);
                 if (dragOver.files.autoScroll(dragY - at[1])) refreshDrag(meta);
             }
+            for (PaneView p : panes) if (p.autoScrollTabs(dragX, dragY)) refreshDrag(meta);
             handler.postDelayed(this, 30);
         }
     };
@@ -234,12 +256,14 @@ public final class MainActivity extends Activity {
     private void restore() {
         List<?> saved = null;
         long which = 0;
+        boolean alone = false;
         try {
             String text = App.get().settings().tabs();
             if (text != null) {
                 Map<String, Object> m = Json.object(Json.parse(text));
                 if (m.get("panes") instanceof List) saved = (List<?>) m.get("panes");
                 which = Json.number(m, "active", 0);
+                alone = Boolean.TRUE.equals(m.get("single"));
             }
         } catch (IllegalArgumentException ignored) {
             // Start fresh.
@@ -248,13 +272,24 @@ public final class MainActivity extends Activity {
             Object pane = saved != null && saved.size() > i ? saved.get(i) : null;
             panes[i].restore(pane instanceof Map ? Json.object(pane) : null);
         }
-        setActive(panes[which == 1 ? 1 : 0]);
+        if (alone) {
+            single = true;
+            // Two panes saved means the app closed while they were being compared.
+            if (saved != null && saved.size() > 1 && saved.get(1) instanceof Map) {
+                panes[0].merge(panes[1], which == 1);
+            }
+            panes[1].setVisibility(View.GONE);
+            panes[0].arrange(true);
+        }
+        setActive(panes[which == 1 && !single ? 1 : 0]);
     }
 
     private void save() {
         List<Object> list = new ArrayList<>();
-        for (PaneView p : panes) list.add(p.save());
-        App.get().settings().setTabs(Json.write(Json.map("active", active == panes[1] ? 1 : 0, "panes", list)));
+        list.add(panes[0].save());
+        list.add(single ? null : panes[1].save());
+        App.get().settings().setTabs(Json.write(Json.map("active", active == panes[1] ? 1 : 0,
+                "panes", list, "single", single || singleAfterCompare)));
     }
 
     @Override protected void onResume() {
@@ -320,9 +355,51 @@ public final class MainActivity extends Activity {
     CompareMode compare() { return compare; }
     void compareToggled() { sidebar.rebuild(); }
     void appsChanged() { sidebar.appsChanged(); }
+    void sharingChanged() { sidebar.rebuild(); }
     int metaState() { return meta; }
     PaneView activePane() { return active; }
     PaneView other(PaneView pane) { return pane == panes[0] ? panes[1] : panes[0]; }
+    boolean single() { return single; }
+
+    /** Switches between two panes and the tabs-only view. */
+    void setSingle(boolean on) {
+        dragCancel();
+        singleAfterCompare = false;
+        if (compare.on()) compare.toggle();
+        if (single != on) arrange(on);
+    }
+
+    void beforeCompare() {
+        if (!single) return;
+        arrange(false);
+        singleAfterCompare = true;
+    }
+
+    void afterCompare() {
+        if (!singleAfterCompare) return;
+        singleAfterCompare = false;
+        arrange(true);
+    }
+
+    private void arrange(boolean on) {
+        menus.close();
+        boolean right = active == panes[1];
+        single = on;
+        if (on) {
+            // The first pane becomes the active one before the other disappears.
+            setActive(panes[0]);
+            panes[0].merge(panes[1], right);
+            panes[1].setVisibility(View.GONE);
+        } else {
+            panes[1].setVisibility(View.VISIBLE);
+            right = panes[0].split(panes[1]);
+        }
+        for (PaneView p : panes) p.arrange(on);
+        PaneView shown = panes[!on && right ? 1 : 0];
+        setActive(shown);
+        shown.files.requestFocus();
+        sidebar.rebuild();
+    }
 
     void setActive(PaneView pane) {
         active = pane;
@@ -338,7 +415,7 @@ public final class MainActivity extends Activity {
     }
 
     void focusRight(PaneView from) {
-        if (from == panes[0]) panes[1].files.requestFocus();
+        if (from == panes[0] && !single) panes[1].files.requestFocus();
     }
 
     void focusBottomBar() {
@@ -363,7 +440,8 @@ public final class MainActivity extends Activity {
     void quit() {
         int running = App.get().jobs().active().size();
         boolean background = App.get().settings().background();
-        if (running == 0 && !background) {
+        boolean sharing = App.get().web().on();
+        if (running == 0 && !background && !sharing) {
             close();
             return;
         }
@@ -375,6 +453,9 @@ public final class MainActivity extends Activity {
         if (background) {
             message.append(message.length() > 0 ? "\n\n" : "")
                     .append("Receiving in the background stops until TV Files is opened again.");
+        }
+        if (sharing) {
+            message.append(message.length() > 0 ? "\n\n" : "").append("Sharing to PC is turned off.");
         }
         new AlertDialog.Builder(this)
                 .setTitle("Quit TV Files?")
@@ -530,7 +611,10 @@ public final class MainActivity extends Activity {
         PaneView p = active;
         switch (event.getKeyCode()) {
             case KeyEvent.KEYCODE_TAB:
+                if (ctrl || single) return () -> p.cycle(shift ? -1 : 1);
                 return () -> other(p).files.requestFocus();
+            case KeyEvent.KEYCODE_D:
+                return ctrl ? () -> setSingle(!single) : null;
             case KeyEvent.KEYCODE_C:
                 return ctrl ? () -> actions.copy(p) : null;
             case KeyEvent.KEYCODE_X:
@@ -687,6 +771,7 @@ public final class MainActivity extends Activity {
         int item = -1;
         int tab = -1;
         boolean trashButton;
+        boolean newTab;
         Sidebar.Target side;
         Device device;
     }
@@ -699,7 +784,11 @@ public final class MainActivity extends Activity {
         dragSource = pane;
         dragFrom = pane.tab().loc;
         dragItems = new ArrayList<>();
-        for (Entry e : targets) dragItems.add(e.at(dragFrom));
+        dragFolders = true;
+        for (Entry e : targets) {
+            dragItems.add(e.at(dragFrom));
+            dragFolders &= e.dir;
+        }
         ghost.start(targets, dragFrom, iconSize);
         dragMove(rawX, rawY, modifiers);
         handler.post(dragScroll);
@@ -716,6 +805,7 @@ public final class MainActivity extends Activity {
     private void refreshDrag(int modifiers) {
         boolean copy = (modifiers & KeyEvent.META_CTRL_ON) != 0;
         Drop drop = dragTarget(dragX, dragY, copy);
+        watchTabs();
         DragView.Effect effect = copy ? DragView.Effect.COPY : DragView.Effect.MOVE;
         String verb = copy ? "Copy to" : "Move to";
         String where = "";
@@ -724,6 +814,10 @@ public final class MainActivity extends Activity {
             boolean home = PaneView.contains(dragSource.files, dragX, dragY)
                     && dragSource.tab().loc.equals(dragFrom);
             effect = home ? DragView.Effect.NONE : DragView.Effect.BLOCKED;
+        } else if (drop.newTab) {
+            effect = DragView.Effect.COPY;
+            verb = "Open in";
+            where = "a new tab";
         } else if (drop.device != null) {
             effect = DragView.Effect.COPY;
             verb = "Send to";
@@ -736,6 +830,24 @@ public final class MainActivity extends Activity {
             where = App.get().places().title(drop.folder);
         }
         ghost.update(dragX, dragY, effect, verb, where);
+    }
+
+    /** Starts the countdown to opening a tab when the drag comes to rest on one. */
+    private void watchTabs() {
+        PaneView over = null;
+        int index = -1;
+        for (PaneView p : panes) {
+            int tab = p.tabAt(dragX, dragY);
+            if (tab >= 0 && tab != p.currentTab()) {
+                over = p;
+                index = tab;
+            }
+        }
+        if (over == springPane && index == springTab) return;
+        handler.removeCallbacks(spring);
+        springPane = over;
+        springTab = index;
+        if (over != null) handler.postDelayed(spring, SPRING_MS);
     }
 
     /** Whether dropping the dragged items there would do something. */
@@ -766,6 +878,13 @@ public final class MainActivity extends Activity {
                 drop.pane = pane;
                 drop.tab = tab;
                 drop.folder = pane.tabLoc(tab);
+            } else if (pane.addTabAt(rawX, rawY)) {
+                // Only folders can be opened.
+                if (dragFolders) {
+                    drop = new Drop();
+                    drop.pane = pane;
+                    drop.newTab = true;
+                }
             } else if (pane.trashAt(rawX, rawY)) {
                 drop = new Drop();
                 drop.pane = pane;
@@ -801,13 +920,14 @@ public final class MainActivity extends Activity {
                 drop.folder = side.folder;
             }
         }
-        if (drop != null && drop.device == null && !accepts(drop.folder, copy)) drop = null;
+        if (drop != null && drop.device == null && !drop.newTab && !accepts(drop.folder, copy)) drop = null;
         for (PaneView pane : panes) {
             boolean here = drop != null && drop.pane == pane;
             pane.showDropTab(here ? drop.tab : -1);
             pane.showDropTrash(here && drop.trashButton);
+            pane.showDropAddTab(here && drop.newTab);
             pane.files.showDrop(here ? drop.item : -1,
-                    here && drop.tab < 0 && drop.item < 0 && !drop.trashButton);
+                    here && drop.tab < 0 && drop.item < 0 && !drop.trashButton && !drop.newTab);
         }
         sidebar.showDrop(drop == null ? null : drop.side);
         return drop;
@@ -820,7 +940,9 @@ public final class MainActivity extends Activity {
         List<Loc> items = dragItems;
         dragCancel();
         if (drop == null) return;
-        if (drop.device != null) actions.send(drop.device, items);
+        if (drop.newTab) {
+            for (Loc item : items) drop.pane.newTab(item);
+        } else if (drop.device != null) actions.send(drop.device, items);
         else if (Virtual.isTrash(drop.folder)) actions.trash(items);
         else actions.transfer(items, drop.folder, !copy);
     }
@@ -829,11 +951,15 @@ public final class MainActivity extends Activity {
         dragItems = null;
         dragOver = null;
         handler.removeCallbacks(dragScroll);
+        handler.removeCallbacks(spring);
+        springPane = null;
+        springTab = -1;
         if (ghost == null) return;
         ghost.stop();
         for (PaneView pane : panes) {
             pane.showDropTab(-1);
             pane.showDropTrash(false);
+            pane.showDropAddTab(false);
             pane.files.showDrop(-1, false);
         }
         sidebar.showDrop(null);

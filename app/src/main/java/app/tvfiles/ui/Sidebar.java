@@ -93,7 +93,7 @@ final class Sidebar extends ScrollView {
 
     private String current() {
         StringBuilder b = new StringBuilder();
-        b.append(App.get().settings().sidebarNarrow());
+        b.append(App.get().settings().sidebarNarrow()).append(App.get().web().on());
         for (Places.Volume v : volumes) b.append('\n').append(v.path).append(v.name);
         for (Settings.Share s : App.get().settings().shares()) b.append('\n').append(s.id).append(s.label());
         for (Device d : App.get().share().peers()) b.append('\n').append(d.fingerprint).append(d.alias);
@@ -139,6 +139,8 @@ final class Sidebar extends ScrollView {
         appRows(narrow);
 
         heading("Network");
+        row(R.drawable.ic_computer, App.get().web().on() ? "Share to PC: on" : "Share to PC", null,
+                () -> ShareScreen.open(host), null).setActivated(App.get().web().on());
         for (Settings.Share s : App.get().settings().shares()) {
             Loc root = new Loc(s.id, "/");
             View row = row(R.drawable.ic_network, s.label(), s.id, () -> go(root),
@@ -241,7 +243,9 @@ final class Sidebar extends ScrollView {
         MenuList m = new MenuList();
         m.add(R.drawable.ic_open, "Open", () -> go(loc)).bold();
         m.add(R.drawable.ic_tab_new, "Open in new tab", () -> pane.newTab(loc));
-        m.add(R.drawable.ic_copy_other, "Open in other pane", () -> host.other(pane).navigate(loc, null));
+        if (!host.single()) {
+            m.add(R.drawable.ic_copy_other, "Open in other pane", () -> host.other(pane).navigate(loc, null));
+        }
         if (share != null) {
             m.divider();
             m.add(R.drawable.ic_rename, "Edit share…", () -> NetworkUi.edit(host, share));
@@ -273,6 +277,8 @@ final class Sidebar extends ScrollView {
         s.addState(new int[] {android.R.attr.state_selected}, Ui.round(host, 0xFF2E6B47));
         s.addState(new int[] {android.R.attr.state_focused}, Ui.round(host, Ui.FOCUS));
         s.addState(new int[] {android.R.attr.state_hovered}, Ui.round(host, Ui.HOVER));
+        // Something that is switched on.
+        s.addState(new int[] {android.R.attr.state_activated}, Ui.round(host, 0xFF24563A));
         s.addState(new int[] {}, Ui.round(host, 0));
         return s;
     }
