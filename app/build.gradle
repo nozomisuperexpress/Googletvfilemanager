@@ -59,6 +59,9 @@ android {
 
 dependencies {
     implementation 'com.hierynomus:smbj:0.14.0'
-    implementation 'com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.03'
+    implementation('com.github.omicronapps:7-Zip-JBinding-4Android:Release-16.02-2.03') {
+        // The engine doesn't use these UI libraries; leaving them out keeps builds quick.
+        exclude group: 'androidx.appcompat'
+    }
     testImplementation 'junit:junit:4.13.2'
 }
