@@ -24,6 +24,7 @@ import app.tvfiles.core.Json;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Progress;
+import app.tvfiles.core.Virtual;
 import app.tvfiles.localsend.Client;
 import app.tvfiles.localsend.Device;
 import app.tvfiles.localsend.Discovery;
@@ -294,7 +295,7 @@ public final class LocalShare implements Server.Host {
         usual.setId(1);
         where.addView(usual);
         boolean offerHere = here != null && !here.equals(fallback)
-                && !app.tvfiles.core.Virtual.isVirtual(here);
+                && !Virtual.isVirtual(here);
         if (offerHere) {
             RadioButton current = new RadioButton(activity);
             current.setText("Save here: " + App.get().places().describe(here));
