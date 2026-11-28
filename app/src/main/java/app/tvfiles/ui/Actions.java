@@ -115,6 +115,7 @@ final class Actions {
         Loc folder = pane.tab().loc;
         Loc loc = entry.at(folder);
         if (entry.dir) {
+            host.compare().opening(pane, entry);
             pane.navigate(loc, null);
         } else if (Format.isImage(entry.title())) {
             view(pane, entry);
@@ -196,7 +197,12 @@ final class Actions {
 
     void toolbarMenu(PaneView pane) {
         boolean background = pane.tab().selection.count() == 0;
-        host.showMenu(build(pane, background, host.mouseInUse()), title(pane, background));
+        MenuList m = build(pane, background, host.mouseInUse());
+        m.divider();
+        m.add(R.drawable.ic_compare, host.compare().on() ? "Stop comparing" : "Compare panes",
+                host.compare()::toggle).shortcut("Ctrl+E");
+        m.add(R.drawable.ic_quit, "Quit TV Files", host::quit).shortcut("Ctrl+Q");
+        host.showMenu(m, title(pane, background));
     }
 
     private MenuList fileMenu(PaneView pane, boolean popup) {
@@ -350,8 +356,6 @@ final class Actions {
     }
 
     void sortMenu(PaneView pane) { host.showMenu(sortChoices(pane), "Sort by"); }
-
-    void viewMenu(PaneView pane) { host.showMenu(viewChoices(pane), "View"); }
 
     private void toggleHidden() {
         settings().setShowHidden(!settings().showHidden());
@@ -599,6 +603,44 @@ final class Actions {
         else trash(items);
     }
 
+    /**
+     * The toolbar's Delete button: to the trash, or for good when asked for or already there.
+     * Anything that wasn't explicitly selected is confirmed first.
+     */
+    void deleteButton(PaneView pane, boolean permanently) {
+        List<Loc> items = selected(pane);
+        if (items.isEmpty()) {
+            Ui.toast(host, "Select something to delete");
+            return;
+        }
+        if (permanently || anyInTrash(items)) {
+            deleteForever(items);
+            return;
+        }
+        boolean network = false;
+        for (Loc item : items) network |= !LocalFs.ID.equals(item.fs);
+        // Network files are always confirmed by trash itself.
+        if (pane.tab().selection.count() > 0 || network) {
+            trash(items);
+        } else {
+            Ui.confirm(host, "Move " + describe(items) + " to the trash?", "Move to trash", () -> trash(items));
+        }
+    }
+
+    void deleteMenu(PaneView pane) {
+        List<Loc> items = selected(pane);
+        boolean any = !items.isEmpty();
+        MenuList m = new MenuList();
+        m.add(R.drawable.ic_trash, "Move to trash", () -> trash(items)).enabled(any && !anyInTrash(items));
+        m.add(R.drawable.ic_delete_forever, "Delete permanently…", () -> deleteForever(items))
+                .shortcut("Shift+Del").enabled(any);
+        if (!any) {
+            Ui.toast(host, "Select something to delete");
+            return;
+        }
+        host.showMenu(m, "Delete " + describe(items));
+    }
+
     /** Moves local files to the trash. Network files have none, so it asks before deleting them. */
     void trash(List<Loc> items) {
         List<Loc> keepable = new ArrayList<>();
@@ -819,77 +861,7 @@ final class Actions {
 
     /** Details of the given items, or of the folder itself when there are none. */
     private void properties(Loc folder, List<Entry> entries) {
-        if (entries.isEmpty() && Virtual.isVirtual(folder)) return;
-        List<Loc> items = entries.isEmpty() ? java.util.Collections.singletonList(folder)
-                : locations(folder, entries);
-        Entry one = entries.size() == 1 ? entries.get(0) : null;
-        StringBuilder head = new StringBuilder();
-        if (items.size() == 1) {
-            Loc item = items.get(0);
-            head.append("Name: ").append(one != null ? one.title() : places().title(item));
-            if (one != null && Virtual.isTrash(folder)) {
-                head.append("\nWas in: ").append(one.note)
-                        .append("\nDeleted: ").append(Format.date(one.modified));
-            } else if (!places().isRoot(item)) {
-                head.append("\nLocation: ").append(places().describe(item.parent()));
-            }
-            if (one != null) head.append("\nType: ").append(Format.type(one));
-        } else {
-            head.append(items.size()).append(" items");
-            if (!Virtual.isVirtual(folder)) head.append("\nLocation: ").append(places().describe(folder));
-        }
-        Progress progress = new Progress();
-        AlertDialog dialog = new AlertDialog.Builder(host)
-                .setTitle("Properties")
-                .setMessage(head + "\nSize: calculating…")
-                .setPositiveButton("Close", null)
-                .setOnDismissListener(d -> progress.cancel())
-                .show();
-        boolean deleted = Virtual.isTrash(folder);
-        QUICK.execute(() -> {
-            StringBuilder tail = new StringBuilder();
-            try {
-                long[] totals = new long[3];
-                long modified = 0;
-                for (Loc item : items) {
-                    Fs fs = places().fs(item.fs);
-                    if (fs == null) throw new IOException("That network share is no longer saved");
-                    Entry e = fs.stat(item.path);
-                    if (e == null) throw new IOException("No longer exists");
-                    modified = e.modified;
-                    // The folder itself isn't counted when describing a folder's contents.
-                    if (items.size() == 1 && e.dir) {
-                        if (!e.link) {
-                            for (Entry child : fs.list(item.path)) {
-                                Tree.count(fs, PathUtil.join(item.path, child.name), child, progress, totals);
-                            }
-                        }
-                    } else {
-                        Tree.count(fs, item.path, e, progress, totals);
-                    }
-                }
-                tail.append("\nSize: ").append(Format.size(totals[2]))
-                        .append(String.format(java.util.Locale.US, " (%,d bytes)", totals[2]));
-                if (one == null || one.dir) {
-                    tail.append("\nContains: ").append(totals[0]).append(" file(s), ")
-                            .append(totals[1]).append(" folder(s)");
-                }
-                if (items.size() == 1 && modified > 0 && !deleted) {
-                    tail.append("\nModified: ").append(Format.date(modified));
-                }
-                if (entries.isEmpty()) {
-                    long free = places().fs(folder.fs).freeSpace(folder.path);
-                    if (free >= 0) tail.append("\nFree space: ").append(Format.size(free));
-                }
-            } catch (Progress.Cancelled e) {
-                return;
-            } catch (IOException | RuntimeException e) {
-                tail.append("\nSize: unavailable. ").append(e.getMessage());
-            }
-            main.post(() -> {
-                if (dialog.isShowing()) dialog.setMessage(head.toString() + tail);
-            });
-        });
+        PropertiesDialog.show(host, folder, entries);
     }
 
     // ---- LocalSend
@@ -992,6 +964,7 @@ final class Actions {
             host.applySettings();
         });
         m.add("LocalSend…", () -> host.showLocalSend(new ArrayList<>()));
+        m.add("Quit TV Files", host::quit);
         m.showLarge(host, "Settings");
     }
 
@@ -1012,9 +985,12 @@ final class Actions {
                 + "Checkboxes, Ctrl-click and Shift-click select.  Drag from empty space draws a box.\n"
                 + "Drag moves files; hold Ctrl to copy.  Drop on a folder, pane, tab, drive, the trash\n"
                 + "button or a LocalSend device.  Ctrl + wheel changes icon size.\n"
+                + "The red X deletes what is selected (to the trash); right-click it, or Shift-click,\n"
+                + "to delete for good.  Quit is at the bottom of the sidebar.\n"
                 + "In details view, drag a name to move it and drag column edges to resize.\n\n"
                 + "KEYBOARD\n"
                 + "Ctrl+C, X, V, Z, A, F, T, W.  Ctrl+Shift+N new folder.  F2 rename.  F5 refresh.\n"
+                + "Ctrl+E compare the panes.  Ctrl+Q quit.\n"
                 + "Del trash, Shift+Del delete.  Alt+Enter properties.  Backspace up.  Alt+arrows back and\n"
                 + "forward.  Tab switches panes.  Type to jump to a name.");
     }

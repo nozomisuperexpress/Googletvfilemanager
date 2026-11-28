@@ -55,6 +55,7 @@ public final class MainActivity extends Activity {
     private Sidebar sidebar;
     private LocalSendScreen localSend;
     private MenuOverlay menus;
+    private CompareMode compare;
 
     private LinearLayout jobBar;
     private TextView jobText;
@@ -76,9 +77,10 @@ public final class MainActivity extends Activity {
     private float pointerX, pointerY;
     private long sideBackAt, secondaryAt;
 
-    private TextView ghost;
+    private DragView ghost;
     private List<Loc> dragItems;
-    private String dragWhat;
+    private Loc dragFrom;
+    private PaneView dragSource;
     private PaneView dragOver;
     private float dragX, dragY;
 
@@ -135,6 +137,8 @@ public final class MainActivity extends Activity {
             if (i == 1) p.setMarginStart(Ui.dp(this, 2));
             row.addView(panes[i], p);
         }
+        compare = new CompareMode(this, panes);
+        column.addView(compare.bar);
         column.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         jobBar = bar();
@@ -172,13 +176,9 @@ public final class MainActivity extends Activity {
         menus = new MenuOverlay(this);
         root.addView(menus);
 
-        ghost = Ui.text(this, "", 13, 0xFFFFFFFF);
-        ghost.setBackground(Ui.round(this, 0xEE2F66C8));
-        ghost.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        ghost.setMaxWidth(Ui.dp(this, 360));
+        ghost = new DragView(this);
         ghost.setVisibility(View.GONE);
-        root.addView(ghost, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(ghost);
 
         seenOffers = App.get().undoOffers();
         restore();
@@ -260,6 +260,8 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         reloadBoth();
+        // Apps may have been installed or removed meanwhile.
+        sidebar.appsChanged();
         handler.post(tick);
         App.get().share().search();
         checkPermission();
@@ -315,6 +317,9 @@ public final class MainActivity extends Activity {
 
     Actions actions() { return actions; }
     Thumbs thumbs() { return thumbs; }
+    CompareMode compare() { return compare; }
+    void compareToggled() { sidebar.rebuild(); }
+    void appsChanged() { sidebar.appsChanged(); }
     int metaState() { return meta; }
     PaneView activePane() { return active; }
     PaneView other(PaneView pane) { return pane == panes[0] ? panes[1] : panes[0]; }
@@ -342,13 +347,48 @@ public final class MainActivity extends Activity {
     }
 
     void redraw() {
-        for (PaneView p : panes) p.files.invalidate();
+        for (PaneView p : panes) p.redraw();
+        if (ghost != null) ghost.invalidate();
     }
 
     void reloadBoth() {
         thumbs.forgetFailures();
         for (PaneView p : panes) p.reload();
         sidebar.refreshSpace();
+    }
+
+    // ---- Quitting
+
+    /** Closes the app entirely: nothing keeps running or receiving afterwards. */
+    void quit() {
+        int running = App.get().jobs().active().size();
+        boolean background = App.get().settings().background();
+        if (running == 0 && !background) {
+            close();
+            return;
+        }
+        StringBuilder message = new StringBuilder();
+        if (running > 0) {
+            message.append(running == 1 ? "A transfer is" : running + " transfers are")
+                    .append(" still in progress and will be stopped.");
+        }
+        if (background) {
+            message.append(message.length() > 0 ? "\n\n" : "")
+                    .append("Receiving in the background stops until TV Files is opened again.");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Quit TV Files?")
+                .setMessage(message)
+                .setPositiveButton("Quit", (d, w) -> close())
+                .setNeutralButton("Hide, keep running", (d, w) -> moveTaskToBack(true))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void close() {
+        save();
+        App.get().quit();
+        finishAndRemoveTask();
     }
 
     // ---- LocalSend
@@ -512,6 +552,10 @@ public final class MainActivity extends Activity {
                 return ctrl ? () -> actions.search(p) : null;
             case KeyEvent.KEYCODE_N:
                 return ctrl && shift ? () -> actions.newFolder(p) : null;
+            case KeyEvent.KEYCODE_E:
+                return ctrl ? compare::toggle : null;
+            case KeyEvent.KEYCODE_Q:
+                return ctrl ? this::quit : null;
             case KeyEvent.KEYCODE_F2:
                 return () -> actions.rename(p);
             case KeyEvent.KEYCODE_F5:
@@ -558,6 +602,10 @@ public final class MainActivity extends Activity {
             for (PaneView p : panes) {
                 if (PaneView.contains(p.files, pointerX, pointerY)) {
                     p.files.contextAt(pointerX, pointerY);
+                    return;
+                }
+                if (p.deleteAt(pointerX, pointerY)) {
+                    actions.deleteMenu(p);
                     return;
                 }
                 int tab = p.tabAt(pointerX, pointerY);
@@ -643,14 +691,16 @@ public final class MainActivity extends Activity {
         Device device;
     }
 
-    void dragStart(PaneView pane, float rawX, float rawY, int modifiers) {
-        List<Entry> targets = pane.tab().selection.targets();
+    void dragStart(PaneView pane, Entry grabbed, int iconSize, float rawX, float rawY, int modifiers) {
+        List<Entry> targets = new ArrayList<>(pane.tab().selection.targets());
         if (targets.isEmpty()) return;
-        Loc folder = pane.tab().loc;
+        // The one under the pointer goes on top of the pile.
+        if (targets.remove(grabbed)) targets.add(0, grabbed);
+        dragSource = pane;
+        dragFrom = pane.tab().loc;
         dragItems = new ArrayList<>();
-        for (Entry e : targets) dragItems.add(e.at(folder));
-        dragWhat = targets.size() == 1 ? targets.get(0).title() : targets.size() + " items";
-        ghost.setVisibility(View.VISIBLE);
+        for (Entry e : targets) dragItems.add(e.at(dragFrom));
+        ghost.start(targets, dragFrom, iconSize);
         dragMove(rawX, rawY, modifiers);
         handler.post(dragScroll);
     }
@@ -662,27 +712,30 @@ public final class MainActivity extends Activity {
         refreshDrag(modifiers);
     }
 
-    /** Updates the highlight and the label that follows the pointer. */
+    /** Updates the highlight and the picture and note that follow the pointer. */
     private void refreshDrag(int modifiers) {
         boolean copy = (modifiers & KeyEvent.META_CTRL_ON) != 0;
         Drop drop = dragTarget(dragX, dragY, copy);
-        String label;
+        DragView.Effect effect = copy ? DragView.Effect.COPY : DragView.Effect.MOVE;
+        String verb = copy ? "Copy to" : "Move to";
+        String where = "";
         if (drop == null) {
-            label = (copy ? "Copy " : "Move ") + dragWhat;
+            // Back over where they came from there is nothing to say.
+            boolean home = PaneView.contains(dragSource.files, dragX, dragY)
+                    && dragSource.tab().loc.equals(dragFrom);
+            effect = home ? DragView.Effect.NONE : DragView.Effect.BLOCKED;
         } else if (drop.device != null) {
-            label = "Send " + dragWhat + " to " + drop.device.alias;
+            effect = DragView.Effect.COPY;
+            verb = "Send to";
+            where = drop.device.alias;
         } else if (Virtual.isTrash(drop.folder)) {
-            label = "Move " + dragWhat + " to trash";
+            effect = DragView.Effect.MOVE;
+            verb = "Move to";
+            where = "Trash";
         } else {
-            label = (copy ? "Copy " : "Move ") + dragWhat + "  →  " + App.get().places().title(drop.folder);
+            where = App.get().places().title(drop.folder);
         }
-        ghost.setText(label);
-        int[] origin = new int[2];
-        root.getLocationOnScreen(origin);
-        float x = dragX - origin[0] + Ui.dp(this, 14);
-        if (ghost.getWidth() > 0) x = Math.min(x, root.getWidth() - ghost.getWidth());
-        ghost.setTranslationX(x - root.getPaddingLeft());
-        ghost.setTranslationY(dragY - origin[1] + Ui.dp(this, 14) - root.getPaddingTop());
+        ghost.update(dragX, dragY, effect, verb, where);
     }
 
     /** Whether dropping the dragged items there would do something. */
@@ -777,7 +830,7 @@ public final class MainActivity extends Activity {
         dragOver = null;
         handler.removeCallbacks(dragScroll);
         if (ghost == null) return;
-        ghost.setVisibility(View.GONE);
+        ghost.stop();
         for (PaneView pane : panes) {
             pane.showDropTab(-1);
             pane.showDropTrash(false);

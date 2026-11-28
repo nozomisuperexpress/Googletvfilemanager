@@ -3,6 +3,7 @@ package app.tvfiles.ui;
 import android.app.AlertDialog;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -27,10 +28,9 @@ import java.net.InetAddress;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 
 /** Finding computers, choosing their shared folders, and editing saved shares. */
 final class NetworkUi {
@@ -38,7 +38,36 @@ final class NetworkUi {
 
     private NetworkUi() {}
 
-    /** Lists computers as they are found, by searching the network and by their announcements. */
+    /** A computer in the list: one already added, or one the search has found. */
+    private static final class Computer {
+        String address;
+        String name = "";
+        boolean added, answered, blocked;
+
+        String label(boolean searching) {
+            StringBuilder b = new StringBuilder(name.isEmpty() ? address : name + "   (" + address + ")");
+            if (blocked && !answered) b.append("   — file sharing is closed");
+            else if (added) b.append(answered ? "   — added" : searching ? "   — added, looking…"
+                    : "   — added, not answering");
+            return b.toString();
+        }
+    }
+
+    /** The entry for a computer, matched by its address or its network name. */
+    private static Computer computer(List<Computer> list, String address, String name) {
+        for (Computer c : list) {
+            if (c.address.equalsIgnoreCase(address) || NetBios.same(c.name, name)) return c;
+        }
+        Computer c = new Computer();
+        c.address = address;
+        list.add(c);
+        return c;
+    }
+
+    /**
+     * Lists computers: those already added straight away, then others as they are found by
+     * trying addresses, by asking the whole network and by their announcements.
+     */
     static void find(MainActivity host) {
         LinearLayout box = new LinearLayout(host);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -52,22 +81,38 @@ final class NetworkUi {
         view.setAdapter(adapter);
         box.addView(view, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
-        /* Address to name; the name is empty if the computer didn't say. */
-        Map<String, String> found = new LinkedHashMap<>();
-        List<String> shown = new ArrayList<>();
+        List<Computer> computers = new ArrayList<>();
+        for (Settings.Share saved : App.get().settings().shares()) {
+            Computer c = computer(computers, saved.host, saved.computer);
+            c.added = true;
+            if (c.name.isEmpty()) c.name = saved.computer;
+        }
         Progress progress = new Progress();
-        boolean[] searching = {true};
+        int[] searching = {2};
         Runnable refresh = () -> {
+            int at = view.getSelectedItemPosition();
+            adapter.setNotifyOnChange(false);
             adapter.clear();
-            shown.clear();
-            for (Map.Entry<String, String> e : found.entrySet()) {
-                shown.add(e.getKey());
-                adapter.add(e.getValue().isEmpty() ? e.getKey() : e.getValue() + "   (" + e.getKey() + ")");
+            for (Computer c : computers) adapter.add(c.label(searching[0] > 0));
+            adapter.notifyDataSetChanged();
+            if (at >= 0 && view.hasFocus()) view.setSelection(at);
+            int answering = 0;
+            boolean closed = false;
+            for (Computer c : computers) {
+                if (c.answered) answering++;
+                closed |= c.blocked && !c.answered;
             }
-            status.setText((searching[0] ? "Searching… " : "Search finished. ")
-                    + (found.isEmpty() ? "A computer must be awake, have file sharing turned on, allow it "
-                    + "through its firewall and be on this network."
-                    : found.size() + " computer(s) found."));
+            String text = (searching[0] > 0 ? "Searching… " : "Search finished. ")
+                    + (answering == 0 ? "" : answering + (answering == 1 ? " computer" : " computers")
+                    + " found.");
+            if (closed) {
+                text += "\nA computer with file sharing closed needs its network set to Private and "
+                        + "File and printer sharing turned on.";
+            } else if (answering == 0 && searching[0] == 0) {
+                text += "Check that the computer is awake, on this network, set to a Private network "
+                        + "and has File and printer sharing on. Or enter its address.";
+            }
+            status.setText(text);
         };
 
         AlertDialog dialog = new AlertDialog.Builder(host)
@@ -75,29 +120,47 @@ final class NetworkUi {
                 .setView(box)
                 .setPositiveButton("Enter address", (d, w) -> Ui.input(host,
                         "Computer's IP address or name", "", address -> {
-                            if (!address.isEmpty()) signIn(host, clean(address), "");
+                            if (!address.isEmpty()) connect(host, clean(address), "");
                         }))
                 .setNeutralButton("Search again", (d, w) -> find(host))
                 .setNegativeButton("Close", null)
                 .create();
         view.setOnItemClickListener((parent, item, position, id) -> {
-            if (position >= shown.size()) return;
-            String address = shown.get(position);
+            if (position >= computers.size()) return;
+            Computer c = computers.get(position);
             dialog.dismiss();
-            signIn(host, address, found.get(address));
+            connect(host, c.address, c.name);
+        });
+
+        // Called on any thread with each computer a search comes across.
+        BiConsumer<String, String> found = (address, name) -> MAIN.post(() -> {
+            if (progress.isCancelled()) return;
+            Computer c = computer(computers, address, name);
+            // An added computer that has moved is listed at its new address.
+            c.address = address;
+            if (name != null && !name.isEmpty()) c.name = name;
+            c.answered = true;
+            refresh.run();
+        });
+        BiConsumer<String, String> blocked = (address, name) -> MAIN.post(() -> {
+            if (progress.isCancelled()) return;
+            Computer c = computer(computers, address, name);
+            if (c.name.isEmpty() && name != null) c.name = name;
+            c.blocked = true;
+            refresh.run();
         });
 
         NsdManager nsd = host.getSystemService(NsdManager.class);
-        NsdManager.DiscoveryListener listener = announcements(nsd, (address, name) -> MAIN.post(() -> {
-            if (progress.isCancelled()) return;
-            String old = found.get(address);
-            if (old == null || old.isEmpty()) {
-                found.put(address, name);
-                refresh.run();
-            }
-        }));
+        NsdManager.DiscoveryListener listener = announcements(nsd, found::accept);
+        WifiManager wifi = host.getApplicationContext().getSystemService(WifiManager.class);
+        WifiManager.MulticastLock multicast = wifi == null ? null : wifi.createMulticastLock("tvfiles-find");
+        if (multicast != null) {
+            multicast.setReferenceCounted(false);
+            multicast.acquire();
+        }
         dialog.setOnDismissListener(d -> {
             progress.cancel();
+            if (multicast != null && multicast.isHeld()) multicast.release();
             if (nsd != null) {
                 try {
                     nsd.stopServiceDiscovery(listener);
@@ -115,17 +178,18 @@ final class NetworkUi {
                 Log.w("TVFiles", "Announcement search", e);
             }
         }
+        Runnable finished = () -> MAIN.post(() -> {
+            searching[0]--;
+            if (!progress.isCancelled()) refresh.run();
+        });
         new Thread(() -> {
-            Scanner.scan(Scanner.targets(), Scanner.SMB_PORT, progress, (address, name) -> MAIN.post(() -> {
-                if (progress.isCancelled()) return;
-                if (name != null || !found.containsKey(address)) found.put(address, name == null ? "" : name);
-                refresh.run();
-            }));
-            MAIN.post(() -> {
-                searching[0] = false;
-                if (!progress.isCancelled()) refresh.run();
-            });
+            Scanner.scan(Scanner.targets(), Scanner.SMB_PORT, progress, found);
+            finished.run();
         }, "find-computers").start();
+        new Thread(() -> {
+            Scanner.announced(Scanner.targets(), Scanner.SMB_PORT, progress, found, blocked);
+            finished.run();
+        }, "ask-computers").start();
     }
 
     private interface Found {
@@ -182,27 +246,44 @@ final class NetworkUi {
         return address.trim().replace("smb://", "").replace("\\", "/").replaceAll("^/+|/+$", "");
     }
 
-    /** Asks for the account, then for the computer's shared folders. */
-    private static void signIn(MainActivity host, String address, String computer) {
+    private static final class Account {
+        final String user, password, domain;
+
+        Account(String user, String password, String domain) {
+            this.user = user;
+            this.password = password;
+            this.domain = domain;
+        }
+    }
+
+    /**
+     * Goes to a computer's shared folders. The account already saved for that computer is used
+     * without asking; otherwise the sign-in box comes first.
+     */
+    private static void connect(MainActivity host, String address, String computer) {
         List<Settings.Share> saved = App.get().settings().shares();
-        // The same account is usually right for another folder or computer.
+        // Another computer's account is only offered in the box, never sent unasked.
         Settings.Share last = new Settings.Share();
+        Settings.Share own = null;
         for (Settings.Share s : saved) {
             if (!s.user.isEmpty()) last = s;
         }
         for (Settings.Share s : saved) {
-            if (s.host.equals(address)) last = s;
+            if (s.host.equalsIgnoreCase(address) || NetBios.same(s.computer, computer)) own = s;
         }
-        signIn(host, address, computer, last.user, last.password, last.domain);
+        if (own != null) {
+            listShares(host, address, computer, new Account(own.user, own.password, own.domain));
+        } else {
+            signIn(host, address, computer, new Account(last.user, last.password, last.domain));
+        }
     }
 
-    private static void signIn(MainActivity host, String address, String computer, String oldUser,
-            String oldPassword, String oldDomain) {
+    private static void signIn(MainActivity host, String address, String computer, Account old) {
         LinearLayout form = form(host);
-        EditText user = Ui.field(host, "User name (empty for guest)", oldUser);
-        EditText password = Ui.field(host, "Password", oldPassword);
+        EditText user = Ui.field(host, "User name (empty for guest)", old.user);
+        EditText password = Ui.field(host, "Password", old.password);
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        EditText domain = Ui.field(host, "Domain (usually empty)", oldDomain);
+        EditText domain = Ui.field(host, "Domain (usually empty)", old.domain);
         form.addView(user);
         form.addView(password);
         form.addView(domain);
@@ -210,102 +291,172 @@ final class NetworkUi {
                 .setTitle("Sign in to " + (computer.isEmpty() ? address : computer))
                 .setView(scroll(host, form))
                 .setPositiveButton("Connect", (d, w) -> listShares(host, address, computer,
-                        user.getText().toString().trim(), password.getText().toString(),
-                        domain.getText().toString().trim()))
+                        new Account(user.getText().toString().trim(), password.getText().toString(),
+                                domain.getText().toString().trim())))
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private static void listShares(MainActivity host, String address, String computer, String user,
-            String password, String domain) {
+    private interface Work<T> {
+        T run() throws IOException;
+    }
+
+    private interface Done<T> {
+        void accept(T result, String problem);
+    }
+
+    /** Does network work behind a waiting box that can be cancelled. */
+    private static <T> void await(MainActivity host, String message, Work<T> work, Done<T> done) {
         Progress progress = new Progress();
         AlertDialog waiting = new AlertDialog.Builder(host)
-                .setMessage("Asking " + (computer.isEmpty() ? address : computer) + " for its shared folders…")
+                .setMessage(message)
                 .setNegativeButton("Cancel", null)
                 .setOnDismissListener(d -> progress.cancel())
                 .show();
         new Thread(() -> {
-            List<String> shares = null;
+            T result = null;
             String error = null;
-            String name = computer;
             try {
-                shares = ShareList.of(SmbFs.hostName(address), SmbFs.port(address), user, password, domain);
-                // The network name finds the computer again if its address changes.
-                String netbios = NetBios.name(InetAddress.getByName(SmbFs.hostName(address)), NetBios.PORT, 800);
-                if (netbios != null) name = netbios;
+                result = work.run();
             } catch (IOException | RuntimeException | LinkageError e) {
                 error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             }
-            List<String> result = shares;
+            T value = result;
             String problem = error;
-            String known = name;
             MAIN.post(() -> {
                 if (progress.isCancelled() || host.isDestroyed()) return;
                 waiting.dismiss();
-                if (result != null && !result.isEmpty()) {
-                    choose(host, address, known, user, password, domain, result);
-                    return;
-                }
-                new AlertDialog.Builder(host)
-                        .setTitle(result == null ? "Couldn't list shared folders" : "No shared folders")
-                        .setMessage(result == null ? problem
-                                : "Share a folder on that computer, then try again.")
-                        .setPositiveButton("Try again", (d, w) ->
-                                signIn(host, address, known, user, password, domain))
-                        .setNeutralButton("Type share name", (d, w) -> {
-                            Settings.Share s = new Settings.Share();
-                            s.host = address;
-                            s.computer = known;
-                            s.user = user;
-                            s.password = password;
-                            s.domain = domain;
-                            form(host, s, true);
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
+                done.accept(value, problem);
             });
-        }, "list-shares").start();
+        }, "network-share").start();
     }
 
-    private static void choose(MainActivity host, String address, String computer, String user,
-            String password, String domain, List<String> names) {
-        String[] labels = names.toArray(new String[0]);
-        boolean[] checked = new boolean[labels.length];
-        if (labels.length == 1) checked[0] = true;
-        new AlertDialog.Builder(host)
-                .setTitle("Choose folders to add")
-                .setMultiChoiceItems(labels, checked, (d, i, on) -> checked[i] = on)
-                .setPositiveButton("Add", (d, w) -> {
-                    List<Settings.Share> all = App.get().settings().shares();
-                    List<String> added = new ArrayList<>();
-                    for (int i = 0; i < labels.length; i++) {
-                        if (!checked[i]) continue;
-                        Settings.Share s = new Settings.Share();
-                        s.id = "smb-" + UUID.randomUUID();
-                        // Adding a folder again updates its account and keeps tabs on it working.
-                        for (Settings.Share x : all) {
-                            if (x.host.equalsIgnoreCase(address) && x.share.equalsIgnoreCase(labels[i])) {
-                                s.id = x.id;
-                                s.name = x.name;
-                            }
-                        }
-                        s.host = address;
-                        s.share = labels[i];
-                        s.user = user;
-                        s.password = password;
-                        s.domain = domain;
-                        s.computer = computer;
-                        if (s.name.isEmpty() && !computer.isEmpty()) s.name = labels[i] + " on " + computer;
-                        String id = s.id;
-                        all.removeIf(x -> x.id.equals(id));
-                        all.add(s);
-                        added.add(id);
+    private static void listShares(MainActivity host, String address, String computer, Account account) {
+        String[] name = {computer};
+        NetworkUi.<List<String>>await(host,
+                "Asking " + (computer.isEmpty() ? address : computer) + " for its shared folders…",
+                () -> {
+                    List<String> shares = ShareList.of(SmbFs.hostName(address), SmbFs.port(address),
+                            account.user, account.password, account.domain);
+                    // The network name finds the computer again if its address changes.
+                    String netbios = NetBios.name(InetAddress.getByName(SmbFs.hostName(address)),
+                            NetBios.PORT, 800);
+                    if (netbios != null) name[0] = netbios;
+                    return shares;
+                },
+                (shares, problem) -> {
+                    if (shares != null && !shares.isEmpty()) {
+                        choose(host, address, name[0], account, shares);
+                        return;
                     }
-                    if (added.isEmpty()) Ui.toast(host, "No folder was ticked");
-                    else if (save(host, all, added)) open(host, added.get(0));
-                })
+                    new AlertDialog.Builder(host)
+                            .setTitle(shares == null ? "Couldn't list shared folders" : "No shared folders")
+                            .setMessage(shares == null ? problem : "Share a folder on that computer "
+                                    + "(right-click it › Properties › Sharing), then try again.")
+                            .setPositiveButton("Sign in again", (d, w) ->
+                                    signIn(host, address, name[0], account))
+                            .setNeutralButton("Type share name", (d, w) -> {
+                                Settings.Share s = new Settings.Share();
+                                s.host = address;
+                                s.computer = name[0];
+                                s.user = account.user;
+                                s.password = account.password;
+                                s.domain = account.domain;
+                                form(host, s, true);
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                });
+    }
+
+    /** The saved share for a folder of a computer, or null. */
+    private static Settings.Share saved(List<Settings.Share> all, String address, String computer,
+            String folder) {
+        for (Settings.Share s : all) {
+            if (s.share.equalsIgnoreCase(folder)
+                    && (s.host.equalsIgnoreCase(address) || NetBios.same(s.computer, computer))) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /** One press on a folder opens it. */
+    private static void choose(MainActivity host, String address, String computer, Account account,
+            List<String> names) {
+        List<Settings.Share> all = App.get().settings().shares();
+        String[] labels = new String[names.size()];
+        for (int i = 0; i < labels.length; i++) {
+            boolean added = saved(all, address, computer, names.get(i)) != null;
+            labels[i] = names.get(i) + (added ? "   ✓ added" : "");
+        }
+        new AlertDialog.Builder(host)
+                .setTitle("Open a shared folder on " + (computer.isEmpty() ? address : computer))
+                .setItems(labels, (d, i) -> check(host, address, computer, account, names, names.get(i)))
+                .setPositiveButton("Add all", (d, w) -> add(host, address, computer, account, names))
+                .setNeutralButton("Other account", (d, w) -> signIn(host, address, computer, account))
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /** Makes sure a folder can really be opened before adding it, and says why if not. */
+    private static void check(MainActivity host, String address, String computer, Account account,
+            List<String> names, String folder) {
+        NetworkUi.<Boolean>await(host, "Opening " + folder + "…",
+                () -> {
+                    SmbFs fs = new SmbFs("check", address, folder, account.user, account.password,
+                            account.domain, null);
+                    try {
+                        fs.list("/");
+                        return true;
+                    } finally {
+                        fs.close();
+                    }
+                },
+                (ok, problem) -> {
+                    List<String> one = java.util.Collections.singletonList(folder);
+                    if (ok != null) {
+                        add(host, address, computer, account, one);
+                        return;
+                    }
+                    new AlertDialog.Builder(host)
+                            .setTitle("Couldn't open " + folder)
+                            .setMessage(problem)
+                            .setPositiveButton("Back", (d, w) ->
+                                    choose(host, address, computer, account, names))
+                            .setNeutralButton("Add anyway", (d, w) ->
+                                    add(host, address, computer, account, one))
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                });
+    }
+
+    /** Saves folders to the sidebar and opens the first. */
+    private static void add(MainActivity host, String address, String computer, Account account,
+            List<String> folders) {
+        List<Settings.Share> all = App.get().settings().shares();
+        List<String> added = new ArrayList<>();
+        for (String folder : folders) {
+            Settings.Share s = new Settings.Share();
+            s.id = "smb-" + UUID.randomUUID();
+            // Adding a folder again updates its account and keeps tabs on it working.
+            Settings.Share old = saved(all, address, computer, folder);
+            if (old != null) {
+                s.id = old.id;
+                s.name = old.name;
+                all.remove(old);
+            }
+            s.host = address;
+            s.share = folder;
+            s.user = account.user;
+            s.password = account.password;
+            s.domain = account.domain;
+            s.computer = computer;
+            if (s.name.isEmpty() && !computer.isEmpty()) s.name = folder + " on " + computer;
+            all.add(s);
+            added.add(s.id);
+        }
+        if (save(host, all, added)) open(host, added.get(0));
     }
 
     private static boolean save(MainActivity host, List<Settings.Share> all, List<String> changed) {

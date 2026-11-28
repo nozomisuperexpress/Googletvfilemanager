@@ -53,7 +53,7 @@ final class PaneView extends LinearLayout {
 
     private final LinearLayout tabRow;
     private final HorizontalScrollView tabScroll;
-    private final ImageView back, forward, up, newFolder, search, trash;
+    private final ImageView back, forward, up, newFolder, delete, iconsView, detailsView, search, trash;
     private ImageView lastToolbar;
     private final LinearLayout crumbRow;
     private final HorizontalScrollView crumbScroll;
@@ -85,25 +85,34 @@ final class PaneView extends LinearLayout {
         tabScroll.addView(tabRow);
         addView(tabScroll);
 
-        HorizontalScrollView barScroll = new HorizontalScrollView(host);
-        barScroll.setHorizontalScrollBarEnabled(false);
-        barScroll.setBackgroundColor(Ui.BAR);
+        // The buttons share the width, so all of them are always in view.
         LinearLayout bar = new LinearLayout(host);
+        bar.setBackgroundColor(Ui.BAR);
         bar.setPadding(line * 2, line * 2, line * 2, 0);
-        barScroll.addView(bar);
         tool(bar, R.drawable.ic_home, "Home", () -> navigate(App.get().places().home(), null));
         back = tool(bar, R.drawable.ic_back, "Back", this::back);
         forward = tool(bar, R.drawable.ic_forward, "Forward", this::forward);
         up = tool(bar, R.drawable.ic_up, "Up", this::up);
         newFolder = tool(bar, R.drawable.ic_new_folder, "New folder", () -> host.actions().newFolder(this));
+        delete = tool(bar, R.drawable.ic_delete, "Delete", () -> host.actions().deleteButton(this,
+                (host.metaState() & android.view.KeyEvent.META_SHIFT_ON) != 0));
+        Ui.holdable(delete, () -> {
+            lastToolbar = delete;
+            host.actions().deleteButton(this, (host.metaState() & android.view.KeyEvent.META_SHIFT_ON) != 0);
+        }, () -> host.actions().deleteMenu(this), null);
+        divider(bar);
         tool(bar, R.drawable.ic_zoom_out, "Smaller icons", () -> resize(-1));
         tool(bar, R.drawable.ic_zoom_in, "Larger icons", () -> resize(1));
+        iconsView = tool(bar, R.drawable.ic_grid, "Icon view", () -> setGrid(true));
+        iconsView.setBackground(toggleBackground());
+        detailsView = tool(bar, R.drawable.ic_list, "Details view", () -> setGrid(false));
+        detailsView.setBackground(toggleBackground());
+        divider(bar);
         search = tool(bar, R.drawable.ic_search, "Search", () -> host.actions().search(this));
         tool(bar, R.drawable.ic_sort, "Sort", () -> host.actions().sortMenu(this));
-        tool(bar, R.drawable.ic_grid, "View", () -> host.actions().viewMenu(this));
         trash = tool(bar, R.drawable.ic_trash, "Trash", () -> navigate(Virtual.trash(), null));
         tool(bar, R.drawable.ic_menu, "Menu", () -> host.actions().toolbarMenu(this));
-        addView(barScroll);
+        addView(bar);
 
         LinearLayout pathLine = new LinearLayout(host);
         pathLine.setBackgroundColor(Ui.BAR);
@@ -142,8 +151,31 @@ final class PaneView extends LinearLayout {
             lastToolbar = button[0];
             action.run();
         });
-        bar.addView(button[0], new LayoutParams(Ui.dp(getContext(), 31), Ui.dp(getContext(), 30)));
+        bar.addView(button[0], new LayoutParams(0, Ui.dp(getContext(), 30), 1));
         return button[0];
+    }
+
+    private void divider(LinearLayout bar) {
+        View line = new View(getContext());
+        line.setBackgroundColor(0xFF414958);
+        LayoutParams p = new LayoutParams(Math.max(1, Ui.dp(getContext(), 1)), Ui.dp(getContext(), 18));
+        p.gravity = Gravity.CENTER_VERTICAL;
+        p.setMargins(Ui.dp(getContext(), 1), 0, Ui.dp(getContext(), 1), 0);
+        bar.addView(line, p);
+    }
+
+    /** The background of a button that stays lit while its choice is in effect. */
+    private Drawable toggleBackground() {
+        Context c = getContext();
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[] {android.R.attr.state_pressed}, Ui.round(c, Ui.ACCENT));
+        s.addState(new int[] {android.R.attr.state_focused}, Ui.round(c, Ui.FOCUS));
+        GradientDrawable on = Ui.round(c, 0xFF354A6E);
+        on.setStroke(Math.max(1, Ui.dp(c, 1)), Ui.ACCENT);
+        s.addState(new int[] {android.R.attr.state_activated}, on);
+        s.addState(new int[] {android.R.attr.state_hovered}, Ui.round(c, Ui.HOVER));
+        s.addState(new int[] {}, Ui.round(c, 0));
+        return s;
     }
 
     private static void dim(View v, boolean available) {
@@ -227,6 +259,8 @@ final class PaneView extends LinearLayout {
     }
 
     boolean trashAt(float rawX, float rawY) { return contains(trash, rawX, rawY); }
+
+    boolean deleteAt(float rawX, float rawY) { return contains(delete, rawX, rawY); }
 
     static boolean contains(View v, float rawX, float rawY) {
         int[] at = new int[2];
@@ -354,6 +388,8 @@ final class PaneView extends LinearLayout {
         rebuildTabs();
         rebuildCrumbs();
         Tab t = tab();
+        iconsView.setActivated(t.grid);
+        detailsView.setActivated(!t.grid);
         header.setVisibility(t.grid ? GONE : VISIBLE);
         header.invalidate();
         emptyTrash.setVisibility(Virtual.isTrash(t.loc) ? VISIBLE : GONE);
@@ -375,15 +411,24 @@ final class PaneView extends LinearLayout {
         }
     }
 
+    boolean comparing() { return host.compare().on() && !Virtual.isVirtual(tab().loc); }
+
+    void redraw() {
+        header.invalidate();
+        files.invalidate();
+    }
+
     // ---- Display settings
 
     void sort(Sorter.Key key, boolean ascending) {
         Tab t = tab();
         t.sort = key;
         t.ascending = ascending;
-        List<Entry> items = new ArrayList<>(t.selection.items());
+        // While loading, only what has arrived so far can be sorted.
+        List<Entry> items = new ArrayList<>(t.loading ? t.selection.items() : t.all);
         items.sort(Sorter.comparator(t.sort, t.ascending));
-        t.selection.setItems(items);
+        if (!t.loading) t.all = items;
+        t.selection.setItems(host.compare().filter(this, items));
         rebuild();
         files.refresh(true);
     }
@@ -397,6 +442,17 @@ final class PaneView extends LinearLayout {
         tab().grid = grid;
         rebuild();
         files.refresh(true);
+    }
+
+    /** Lists everything, or only what compare mode wants shown. */
+    void applyFilter() {
+        Tab t = tab();
+        if (t.loading) return;
+        List<Entry> wanted = host.compare().filter(this, t.all);
+        if (wanted.equals(t.selection.items())) return;
+        t.selection.setItems(new ArrayList<>(wanted));
+        files.refresh(false);
+        updateStatus();
     }
 
     void resize(int steps) {
@@ -420,6 +476,7 @@ final class PaneView extends LinearLayout {
         t.loc = loc;
         t.selection.clear();
         t.selection.setItems(new ArrayList<>());
+        t.all = new ArrayList<>();
         t.scroll = 0;
         t.note = "";
         rebuild();
@@ -439,6 +496,13 @@ final class PaneView extends LinearLayout {
     boolean canGoUp() { return !App.get().places().isRoot(tab().loc); }
 
     void up() {
+        if (!canGoUp()) return;
+        host.compare().goingUp(this);
+        upAlone();
+    }
+
+    /** Goes up without taking the other pane along. */
+    void upAlone() {
         Loc loc = tab().loc;
         if (!canGoUp()) return;
         Loc parent = App.get().places().parent(loc);
@@ -552,11 +616,13 @@ final class PaneView extends LinearLayout {
         t.loading = false;
         t.error = problem;
         items.sort(Sorter.comparator(t.sort, t.ascending));
+        t.all = items;
         t.selection.setItems(items);
         if (focus != null) t.selection.focus(focus);
         if (!tabs.contains(t) || tab() != t) return;
         files.refresh(focus != null);
         updateStatus();
+        host.compare().changed();
         if (pendingRename != null) {
             int i = t.selection.indexOf(pendingRename);
             pendingRename = null;

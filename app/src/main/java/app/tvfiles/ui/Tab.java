@@ -27,6 +27,8 @@ final class Tab {
 
     final History history = new History();
     final Selection selection = new Selection();
+    /** Everything in the folder, including what compare mode may be leaving out of the list. */
+    List<app.tvfiles.core.Entry> all = new ArrayList<>();
     /** The item last focused in each folder, so going back returns to it. */
     final Map<Loc, String> remembered = new HashMap<>();
     int scroll;

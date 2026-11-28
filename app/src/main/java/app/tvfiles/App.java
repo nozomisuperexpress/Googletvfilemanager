@@ -2,6 +2,7 @@ package app.tvfiles;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.Intent;
 import android.os.Bundle;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.Undo;
@@ -31,6 +32,14 @@ public final class App extends Application {
     /** Changes each time something new can be undone, so the screen can offer it. */
     public int undoOffers() { return undoOffers; }
 
+    /** Stops everything that would otherwise carry on after the screen has closed. */
+    public void quit() {
+        for (Jobs.Job job : jobs.active()) job.cancel();
+        share.shutdown();
+        places.forgetAll();
+        stopService(new Intent(this, TransferService.class));
+    }
+
     public synchronized void offerUndo(Undo.Step step) {
         undo.push(step);
         undoOffers++;
@@ -54,6 +63,7 @@ public final class App extends Application {
         share = new LocalShare(this);
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override public void onActivityStarted(Activity a) {
+                share.resume();
                 if (++started == 1) share.update();
             }
             @Override public void onActivityStopped(Activity a) {

@@ -17,8 +17,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
+import android.widget.ImageView;
 import app.tvfiles.App;
 import app.tvfiles.Settings;
+import app.tvfiles.core.Compare;
 import app.tvfiles.core.Entry;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.Virtual;
@@ -198,6 +200,35 @@ public final class Smoke extends Instrumentation {
                     && !new File(right, "a.txt").exists());
             settle();
         });
+        step("the drag picture says what letting go will do", () -> {
+            clear(leftPane);
+            DragView ghost = (DragView) field(activity, "ghost");
+            int[] from = item(leftPane, "pic.png");
+            int[] to = inside(rightPane.files, 0.5f, 0.8f);
+            SystemClock.sleep(500);
+            long down = SystemClock.uptimeMillis();
+            mouse(down, MotionEvent.ACTION_DOWN, from[0], from[1], MotionEvent.BUTTON_PRIMARY, 0);
+            glide(down, from, to);
+            check(ui(() -> ghost.isShown()), "no drag picture");
+            String note = ui(ghost::note);
+            check(note.equals("Move to right"), "the note says: " + note);
+            inject(keyEvent(down, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, CTRL));
+            SystemClock.sleep(300);
+            note = ui(ghost::note);
+            check(note.equals("Copy to right"), "with Ctrl the note says: " + note);
+            inject(keyEvent(down, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0));
+            glide(down, to, from);
+            check(ui(ghost::effect) == DragView.Effect.NONE, "at home: " + ui(ghost::effect));
+            int[] nowhere = center((View) field(leftPane, "up"));
+            glide(down, from, nowhere);
+            check(ui(ghost::effect) == DragView.Effect.BLOCKED, "over a button: " + ui(ghost::effect));
+            key(KeyEvent.KEYCODE_ESCAPE, 0);
+            check(!ui(() -> ghost.isShown()), "Escape left the picture");
+            mouse(down, MotionEvent.ACTION_UP, nowhere[0], nowhere[1], 0, 0);
+            SystemClock.sleep(500);
+            check(new File(left, "pic.png").isFile() && !new File(right, "pic.png").exists(),
+                    "a cancelled drag moved the file");
+        });
         step("Ctrl+drag copies", () -> {
             clear(leftPane);
             drag(item(leftPane, "c.txt"), inside(rightPane.files, 0.5f, 0.5f), CTRL);
@@ -236,6 +267,51 @@ public final class Smoke extends Instrumentation {
             key(KeyEvent.KEYCODE_Z, CTRL);
             waitFor("restored", () -> new File(left, "c.txt").isFile());
             settle();
+        });
+        step("toolbar buttons switch between icon and details view", () -> {
+            View details = (View) field(leftPane, "detailsView");
+            View icons = (View) field(leftPane, "iconsView");
+            click(center(icons));
+            check(ui(() -> leftPane.tab().grid && icons.isActivated() && !details.isActivated()), "not icons");
+            click(center(details));
+            check(ui(() -> !leftPane.tab().grid && details.isActivated() && !icons.isActivated()),
+                    "not details");
+            click(center(icons));
+            check(ui(() -> leftPane.tab().grid), "not back to icons");
+        });
+        step("Delete button trashes the selection, and asks when nothing is selected", () -> {
+            View delete = (View) field(leftPane, "delete");
+            clear(leftPane);
+            click(item(leftPane, "c.txt"));
+            SystemClock.sleep(500);
+            click(center(delete));
+            waitFor("trashed", () -> !new File(left, "c.txt").exists());
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("restored", () -> new File(left, "c.txt").isFile());
+            settle();
+            cursor(leftPane, "c.txt");
+            click(center(delete));
+            waitFor("a question", () -> !activity.hasWindowFocus());
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
+            check(new File(left, "c.txt").isFile(), "deleted without an answer");
+        });
+        step("properties box with checksums", () -> {
+            clear(leftPane);
+            click(item(leftPane, "a.txt"));
+            key(KeyEvent.KEYCODE_ENTER, KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON);
+            waitFor("box", () -> !activity.hasWindowFocus());
+            waitForText("a.txt Properties", "Type of file:", "1 byte");
+            pressText("Checksums");
+            waitForText("0cc175b9c0f1b6a831c399e269772661");
+            pressText("OK");
+            waitFor("closed", () -> activity.hasWindowFocus());
+            cursor(leftPane, "Folder");
+            key(KeyEvent.KEYCODE_ENTER, KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON);
+            waitForText("Contains:", "0 folders");
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
         });
         step("New folder button names it in place", () -> {
             click(center((View) field(leftPane, "newFolder")));
@@ -382,6 +458,30 @@ public final class Smoke extends Instrumentation {
             SystemClock.sleep(800);
             key(KeyEvent.KEYCODE_BACK, 0);
         });
+        step("compare mode marks, selects, copies and moves together", this::compare);
+        step("app icons in the sidebar open apps", () -> {
+            ui(() -> {
+                Apps.choose(activity);
+                return null;
+            });
+            waitForText("Apps to show");
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
+            ui(() -> {
+                App.get().settings().setApps(Collections.singletonList("com.android.settings"));
+                activity.appsChanged();
+                return null;
+            });
+            SystemClock.sleep(800);
+            ViewGroup sidebar = (ViewGroup) field(activity, "sidebar");
+            View icon = ui(() -> picture(sidebar, "Settings"));
+            check(icon != null, "no icon for Settings");
+            click(center(icon));
+            waitFor("the app", () -> !activity.hasWindowFocus());
+            SystemClock.sleep(1500);
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("back again", () -> activity.hasWindowFocus());
+        });
         step("network computer search dialog", () -> {
             ui(() -> {
                 NetworkUi.find(activity);
@@ -424,13 +524,136 @@ public final class Smoke extends Instrumentation {
                     && !has(rightPane, "b.txt"));
             settle();
         });
-        step("restart keeps working", () -> {
+        step("a wrong password is explained", () -> {
+            try {
+                ShareList.of(SERVER, 445, "tv", "wrong", "");
+                throw new AssertionError("the wrong password was accepted");
+            } catch (IOException expected) {
+                check(String.valueOf(expected.getMessage()).contains("password wasn't accepted"),
+                        "it says: " + expected.getMessage());
+            }
+        });
+        step("a saved computer goes straight to its folders, one press opens", () -> {
+            Method connect = NetworkUi.class.getDeclaredMethod("connect", MainActivity.class, String.class,
+                    String.class);
+            connect.setAccessible(true);
             ui(() -> {
-                activity.recreate();
+                activity.activePane().navigate(App.get().places().home(), null);
+                return connect.invoke(null, activity, SERVER, "");
+            });
+            waitForText("Open a shared folder", "media");
+            SystemClock.sleep(500);
+            pressItem("media");
+            waitFor("share open", 30000, () -> activity.hasWindowFocus()
+                    && !activity.activePane().tab().loc.fs.equals("local"));
+            loaded(activity.activePane());
+            check(activity.activePane().tab().error == null, String.valueOf(activity.activePane().tab().error));
+        });
+        step("Quit closes the app, and it opens again", () -> {
+            Activity old = activity;
+            ui(() -> {
+                activity.quit();
                 return null;
             });
-            SystemClock.sleep(3000);
+            waitFor("closed", () -> old.isDestroyed());
+            Intent intent = new Intent(getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity = (MainActivity) startActivitySync(intent);
+            SystemClock.sleep(2000);
+            leftPane = ui(() -> activity.activePane());
+            rightPane = ui(() -> activity.other(leftPane));
+            waitFor("window focus", () -> activity.hasWindowFocus());
         });
+    }
+
+    private void compare() throws Exception {
+        File a = new File(base, "cmpL");
+        File b = new File(base, "cmpR");
+        long old = System.currentTimeMillis() - 100_000_000L;
+        stamped(new File(a, "same.txt"), "same", old);
+        stamped(new File(b, "same.txt"), "same", old);
+        stamped(new File(a, "mine.txt"), "mine", old);
+        stamped(new File(a, "newer.txt"), "new text", old + 50_000_000L);
+        stamped(new File(b, "newer.txt"), "old", old);
+        stamped(new File(b, "theirs.txt"), "theirs", old);
+        stamped(new File(a, "sub/x"), "1", old);
+        stamped(new File(b, "sub/y"), "2", old);
+        // The panes are found again by position, left pane first.
+        show(leftPane, a);
+        show(rightPane, b);
+        PaneView first = ui(() -> origin2(leftPane) < origin2(rightPane) ? leftPane : rightPane);
+        PaneView second = ui(() -> activity.other(first));
+        show(first, a);
+        show(second, b);
+        clear(first);
+        click(inside(first.files, 0.9f, 0.9f));
+        key(KeyEvent.KEYCODE_E, CTRL);
+        waitFor("marks", () -> mark(first, "sub") == Compare.State.FOLDER_DIFFERS);
+        check(ui(() -> mark(first, "same.txt") == Compare.State.SAME
+                && mark(first, "mine.txt") == Compare.State.ONLY_HERE
+                && mark(first, "newer.txt") == Compare.State.NEWER
+                && mark(second, "newer.txt") == Compare.State.OLDER
+                && mark(second, "theirs.txt") == Compare.State.ONLY_HERE), "wrong marks");
+        click(center((View) field(activity.compare(), "selectLeft")));
+        check(selected(first) == 2, "expected 2 to copy, got " + selected(first));
+        drag(item(first, "mine.txt"), inside(second.files, 0.5f, 0.85f), CTRL);
+        waitForText("already exists");
+        SystemClock.sleep(500);
+        pressItem("Replace");
+        waitFor("copied", () -> new File(b, "mine.txt").isFile() && new File(b, "newer.txt").length() == 8);
+        settle();
+        waitFor("marked the same after copying", () -> mark(first, "mine.txt") == Compare.State.SAME
+                && mark(first, "newer.txt") == Compare.State.SAME);
+        clear(first);
+        click(center((View) field(activity.compare(), "onlyButton")));
+        check(ui(() -> !has(first, "same.txt") && has(first, "sub") && has(second, "theirs.txt")),
+                "differences only is wrong");
+        cursor(first, "sub");
+        key(KeyEvent.KEYCODE_DPAD_CENTER, 0);
+        waitFor("both inside sub", () -> first.tab().loc.path.endsWith("cmpL/sub")
+                && second.tab().loc.path.endsWith("cmpR/sub"));
+        loaded(first);
+        loaded(second);
+        key(KeyEvent.KEYCODE_BACK, 0);
+        waitFor("both back up", () -> first.tab().loc.path.endsWith("cmpL")
+                && second.tab().loc.path.endsWith("cmpR"));
+        loaded(first);
+        loaded(second);
+        key(KeyEvent.KEYCODE_E, CTRL);
+        waitFor("compare off", () -> !activity.compare().on() && has(first, "same.txt"));
+        show(leftPane, left);
+        show(rightPane, right);
+    }
+
+    private static int origin2(View view) {
+        int[] at = new int[2];
+        view.getLocationOnScreen(at);
+        return at[0];
+    }
+
+    private Compare.State mark(PaneView pane, String name) {
+        int i = index(pane, name);
+        return i < 0 ? null : activity.compare().state(pane, pane.tab().selection.items().get(i));
+    }
+
+    private static void stamped(File file, String text, long time) throws IOException {
+        file.getParentFile().mkdirs();
+        write(file, text);
+        check(file.setLastModified(time), "this storage doesn't keep dates");
+    }
+
+    private static View picture(ViewGroup in, String label) {
+        for (int i = 0; i < in.getChildCount(); i++) {
+            View child = in.getChildAt(i);
+            if (child instanceof ImageView && label.contentEquals(String.valueOf(child.getContentDescription()))) {
+                return child;
+            }
+            if (child instanceof ViewGroup) {
+                View found = picture((ViewGroup) child, label);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private void extract(String archive, String expected, String password) throws Exception {
@@ -747,6 +970,17 @@ public final class Smoke extends Instrumentation {
         return found.isEmpty() ? null : found.get(0);
     }
 
+    /** Waits until all of these can be read on screen. Must not run on the app's own thread. */
+    private void waitForText(String... texts) {
+        long end = SystemClock.uptimeMillis() + 30000;
+        for (String text : texts) {
+            while (findText(text) == null) {
+                if (SystemClock.uptimeMillis() > end) throw new AssertionError("Never showed: " + text);
+                SystemClock.sleep(300);
+            }
+        }
+    }
+
     private void pressText(String text) throws Exception {
         SystemClock.sleep(400);
         AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
@@ -757,7 +991,33 @@ public final class Smoke extends Instrumentation {
         throw new AssertionError("No button " + text);
     }
 
+    /** Clicks the row of a dialog's list that reads exactly this, or starts with it. */
+    private void pressItem(String text) throws Exception {
+        SystemClock.sleep(400);
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        check(root != null, "no window");
+        for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(text)) {
+            if (String.valueOf(node.getText()).startsWith(text)) {
+                android.graphics.Rect r = new android.graphics.Rect();
+                node.getBoundsInScreen(r);
+                click(new int[] {r.centerX(), r.centerY()});
+                return;
+            }
+        }
+        throw new AssertionError("No entry " + text);
+    }
+
     // ---- Input
+
+    /** Moves the held mouse button from one place to another. */
+    private void glide(long down, int[] from, int[] to) {
+        for (int i = 1; i <= 12; i++) {
+            SystemClock.sleep(30);
+            mouse(down, MotionEvent.ACTION_MOVE, from[0] + (to[0] - from[0]) * i / 12f,
+                    from[1] + (to[1] - from[1]) * i / 12f, MotionEvent.BUTTON_PRIMARY, 0);
+        }
+        SystemClock.sleep(250);
+    }
 
     private void inject(InputEvent event) {
         check(getUiAutomation().injectInputEvent(event, true), "input was refused");

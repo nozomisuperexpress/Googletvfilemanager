@@ -1,13 +1,12 @@
 package app.tvfiles.ui;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.SystemClock;
+import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.InputDevice;
@@ -16,12 +15,11 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import app.tvfiles.App;
+import app.tvfiles.core.Compare;
 import app.tvfiles.core.Entry;
 import app.tvfiles.core.Format;
-import app.tvfiles.core.Fs;
 import app.tvfiles.core.Layout;
 import app.tvfiles.core.Loc;
-import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Selection;
 import app.tvfiles.core.Virtual;
 import java.util.HashSet;
@@ -42,13 +40,11 @@ final class FileView extends View {
     private final PaneView pane;
     private final MainActivity host;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final IconPainter icons;
     private final TextPaint name = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint detail = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-    private final TextPaint badge = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint tag = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
-    private final Rect source = new Rect();
-    private final Path shape = new Path();
     private Layout layout = Layout.list(1, 1, 0);
 
     private Mode mode = Mode.IDLE;
@@ -102,6 +98,7 @@ final class FileView extends View {
         super(host);
         this.host = host;
         this.pane = pane;
+        icons = new IconPainter(host);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setDefaultFocusHighlightEnabled(false);
@@ -109,9 +106,8 @@ final class FileView extends View {
         name.setTextSize(sp(12));
         detail.setColor(Ui.DIM);
         detail.setTextSize(sp(11));
-        badge.setColor(0xFFFFFFFF);
-        badge.setTextAlign(Paint.Align.CENTER);
-        badge.setFakeBoldText(true);
+        tag.setColor(0xFFFFFFFF);
+        tag.setTextSize(sp(9));
     }
 
     private float sp(float v) { return v * getResources().getDisplayMetrics().scaledDensity; }
@@ -148,6 +144,11 @@ final class FileView extends View {
     void reveal(int index) {
         tab().scroll = layout.scrollToShow(index, tab().scroll, getHeight());
         invalidate();
+    }
+
+    /** The size of the picture that follows the pointer: as shown in icons, larger than a row. */
+    private int dragIconSize() {
+        return tab().grid ? Math.max(dp(48), Math.min(dp(96), dp(tab().iconDp))) : dp(56);
     }
 
     /** Where an item's name is drawn, for typing a new one over it. */
@@ -200,9 +201,15 @@ final class FileView extends View {
                 : search ? "Nothing found"
                 : Virtual.isTrash(t.loc) ? "The trash is empty" : "This folder is empty";
         if (message != null) {
-            String line = TextUtils.ellipsize(message, detail, getWidth() - dp(24), TextUtils.TruncateAt.END)
-                    .toString();
-            canvas.drawText(line, (getWidth() - detail.measureText(line)) / 2, getHeight() / 2f, detail);
+            // Explanations of network problems run to several lines.
+            int width = Math.max(1, getWidth() - dp(32));
+            StaticLayout text = StaticLayout.Builder.obtain(message, 0, message.length(), detail, width)
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                    .build();
+            canvas.save();
+            canvas.translate(dp(16), Math.max(dp(8), (getHeight() - text.getHeight()) / 2f));
+            text.draw(canvas);
+            canvas.restore();
         } else {
             Set<Loc> cut = App.get().clipboardIsCut() && !App.get().clipboard().isEmpty()
                     ? new HashSet<>(App.get().clipboard()) : null;
@@ -212,10 +219,15 @@ final class FileView extends View {
                 int top = layout.top(i) - t.scroll;
                 if (top > getHeight()) break;
                 Entry e = items.get(i);
-                // Items waiting to be moved are faded.
-                boolean faded = cut != null && cut.contains(e.at(t.loc));
-                if (faded) canvas.saveLayerAlpha(0, top, getWidth(), top + layout.cellHeight, 110);
-                drawItem(canvas, c, e, i, layout.left(i), top);
+                Compare.State mark = host.compare().state(pane, e);
+                // Items waiting to be moved are faded, as are those compare mode finds alike.
+                boolean faded = cut != null && cut.contains(e.at(t.loc))
+                        || mark == Compare.State.SAME && !t.selection.isSelected(i);
+                if (faded) {
+                    canvas.saveLayerAlpha(layout.left(i), top, layout.left(i) + layout.cellWidth,
+                            top + layout.cellHeight, 110);
+                }
+                drawItem(canvas, c, e, i, layout.left(i), top, mark);
                 if (faded) canvas.restore();
             }
             drawScrollbar(canvas);
@@ -264,7 +276,46 @@ final class FileView extends View {
         paint.setStyle(Paint.Style.FILL);
     }
 
-    private void drawItem(Canvas canvas, Columns c, Entry e, int i, int left, int top) {
+    private static String word(Compare.State mark) {
+        switch (mark) {
+            case ONLY_HERE: return "Only here";
+            case NEWER: return "Newer";
+            case OLDER: return "Older";
+            case DIFFERENT: return "Size differs";
+            case FOLDER_DIFFERS: return "Differs inside";
+            case CHECKING: return "Checking…";
+            case UNKNOWN: return "Not checked";
+            default: return "Same";
+        }
+    }
+
+    private static int markColor(Compare.State mark) {
+        switch (mark) {
+            case ONLY_HERE: return 0xFF2E8B57;
+            case NEWER: return 0xFF2F66C8;
+            case OLDER: return 0xFF8A6D3B;
+            case DIFFERENT: case FOLDER_DIFFERS: return 0xFFC0582B;
+            default: return 0xFF4A5264;
+        }
+    }
+
+    /** The coloured tag in the corner of an icon in compare mode. */
+    private void tag(Canvas canvas, Compare.State mark, int left, int top) {
+        if (mark == Compare.State.SAME) return;
+        String text = word(mark);
+        float width = Math.min(layout.cellWidth - dp(30), tag.measureText(text) + dp(8));
+        float right = left + layout.cellWidth - dp(2);
+        rect.set(right - width, top + dp(2), right, top + dp(17));
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(markColor(mark));
+        canvas.drawRoundRect(rect, dp(3), dp(3), fill);
+        String shown = TextUtils.ellipsize(text, tag, width - dp(6), TextUtils.TruncateAt.END).toString();
+        float baseline = rect.centerY() - (tag.ascent() + tag.descent()) / 2;
+        canvas.drawText(shown, rect.centerX() - tag.measureText(shown) / 2, baseline, tag);
+    }
+
+    private void drawItem(Canvas canvas, Columns c, Entry e, int i, int left, int top,
+            Compare.State mark) {
         Selection s = selection();
         boolean selected = s.isSelected(i);
         rect.set(left, top, left + layout.cellWidth, top + layout.cellHeight);
@@ -287,6 +338,7 @@ final class FileView extends View {
                     TextUtils.TruncateAt.MIDDLE).toString();
             canvas.drawText(label, left + (layout.cellWidth - name.measureText(label)) / 2,
                     top + layout.cellHeight - dp(7), name);
+            if (mark != null) tag(canvas, mark, left, top);
             if (selected || i == hover) {
                 checkbox(getContext(), canvas, fill, left + dp(12), top + dp(12), selected ? CHECKED : EMPTY);
             }
@@ -300,9 +352,22 @@ final class FileView extends View {
             column(canvas, e.title(), name, nameX, c.size - nameX - dp(6), baseline, TextUtils.TruncateAt.MIDDLE);
             column(canvas, e.dir ? "" : Format.size(e.size), detail, c.size, c.type - c.size - dp(6), baseline,
                     TextUtils.TruncateAt.END);
-            column(canvas, c.places ? (e.note == null ? "" : e.note) : Format.type(e), detail, c.type,
-                    c.date - c.type - dp(6), baseline,
-                    c.places ? TextUtils.TruncateAt.START : TextUtils.TruncateAt.END);
+            if (mark != null) {
+                if (mark != Compare.State.SAME) {
+                    fill.setColor(markColor(mark));
+                    canvas.drawRect(left, top + dp(3), left + dp(3), top + layout.cellHeight - dp(3), fill);
+                }
+                // The mark takes the place of the type while comparing.
+                int plain = detail.getColor();
+                if (mark != Compare.State.SAME) detail.setColor(lighten(markColor(mark)));
+                column(canvas, word(mark), detail, c.type, c.date - c.type - dp(6), baseline,
+                        TextUtils.TruncateAt.END);
+                detail.setColor(plain);
+            } else {
+                column(canvas, c.places ? (e.note == null ? "" : e.note) : Format.type(e), detail, c.type,
+                        c.date - c.type - dp(6), baseline,
+                        c.places ? TextUtils.TruncateAt.START : TextUtils.TruncateAt.END);
+            }
             column(canvas, Format.date(e.modified), detail, c.date, c.width - c.date - dp(4), baseline,
                     TextUtils.TruncateAt.END);
         }
@@ -319,6 +384,11 @@ final class FileView extends View {
         }
     }
 
+    /** Halfway to white, so that a mark's colour can be read as text. */
+    private static int lighten(int color) {
+        return 0xFF000000 | ((color >> 1) & 0x7F7F7F) + 0x7F7F7F;
+    }
+
     private void column(Canvas canvas, String text, TextPaint paint, int x, int width, float baseline,
             TextUtils.TruncateAt cut) {
         if (width <= 0 || text.isEmpty()) return;
@@ -326,66 +396,7 @@ final class FileView extends View {
     }
 
     private void drawIcon(Canvas canvas, Entry e, int x, int y, int size) {
-        if (!e.dir && Format.isImage(e.title())) {
-            Loc at = e.at(tab().loc);
-            Fs fs = App.get().places().fs(at.fs);
-            Bitmap b = fs == null ? null : host.thumbs().get(fs, at.path, e, size, host::redraw);
-            if (b != null) {
-                float scale = (float) size / Math.max(b.getWidth(), b.getHeight());
-                float w = b.getWidth() * scale, h = b.getHeight() * scale;
-                source.set(0, 0, b.getWidth(), b.getHeight());
-                rect.set(x + (size - w) / 2, y + (size - h) / 2, x + (size + w) / 2, y + (size + h) / 2);
-                canvas.drawBitmap(b, source, rect, bitmapPaint);
-                return;
-            }
-        }
-        fill.setStyle(Paint.Style.FILL);
-        float u = size / 20f;
-        if (e.dir) {
-            fill.setColor(0xFFC99A3C);
-            rect.set(x + u, y + 3 * u, x + 9 * u, y + 8 * u);
-            canvas.drawRoundRect(rect, u, u, fill);
-            fill.setColor(0xFFE9B850);
-            rect.set(x + u, y + 5 * u, x + 19 * u, y + 17 * u);
-            canvas.drawRoundRect(rect, u, u, fill);
-            return;
-        }
-        String ext = PathUtil.extension(e.title());
-        shape.reset();
-        shape.moveTo(x + 4 * u, y + u);
-        shape.lineTo(x + 12 * u, y + u);
-        shape.lineTo(x + 17 * u, y + 6 * u);
-        shape.lineTo(x + 17 * u, y + 19 * u);
-        shape.lineTo(x + 4 * u, y + 19 * u);
-        shape.close();
-        fill.setColor(color(e.title(), ext));
-        canvas.drawPath(shape, fill);
-        shape.reset();
-        shape.moveTo(x + 12 * u, y + u);
-        shape.lineTo(x + 12 * u, y + 6 * u);
-        shape.lineTo(x + 17 * u, y + 6 * u);
-        shape.close();
-        fill.setColor(0x66FFFFFF);
-        canvas.drawPath(shape, fill);
-        if (size >= dp(40) && !ext.isEmpty() && ext.length() <= 4) {
-            badge.setTextSize(4 * u);
-            canvas.drawText(ext.toUpperCase(Locale.ROOT), x + 10.5f * u, y + 14.5f * u, badge);
-        }
-    }
-
-    private static int color(String name, String ext) {
-        if (Format.isArchive(name)) return 0xFFB7672F;
-        if (Format.isImage(name)) return 0xFF3C7FB5;
-        switch (ext) {
-            case "mp4": case "mkv": case "avi": case "mov": case "webm": case "ts": case "m4v":
-                return 0xFF7A5AB8;
-            case "mp3": case "flac": case "m4a": case "ogg": case "wav": case "aac":
-                return 0xFF2F8F7F;
-            case "apk":
-                return 0xFF4E9A45;
-            default:
-                return 0xFF687284;
-        }
+        icons.draw(canvas, e, e.at(tab().loc), host.thumbs(), host::redraw, x, y, size);
     }
 
     private void drawScrollbar(Canvas canvas) {
@@ -641,7 +652,8 @@ final class FileView extends View {
                         mode = Mode.DRAGGING;
                         hover = -1;
                         changed();
-                        host.dragStart(pane, event.getRawX(), event.getRawY(), meta);
+                        host.dragStart(pane, s.items().get(downIndex), dragIconSize(),
+                                event.getRawX(), event.getRawY(), meta);
                     } else {
                         mode = Mode.BOXING;
                         boxBase = ctrl || shift ? s.snapshot() : new LinkedHashSet<>();

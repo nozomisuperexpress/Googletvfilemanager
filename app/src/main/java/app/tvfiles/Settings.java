@@ -71,6 +71,14 @@ public final class Settings {
     }
     public void setQuickSave(QuickSave v) { prefs.edit().putString("quicksave", v.name()).apply(); }
 
+    /** The apps whose icons are in the sidebar, as package names in order. */
+    public List<String> apps() {
+        List<String> out = new ArrayList<>();
+        for (String id : prefs.getString("apps", "").split("\n")) if (!id.isEmpty()) out.add(id);
+        return out;
+    }
+    public void setApps(List<String> v) { prefs.edit().putString("apps", String.join("\n", v)).apply(); }
+
     public String favorites() { return prefs.getString("favorites", "[]"); }
     public void setFavorites(String json) { prefs.edit().putString("favorites", json).apply(); }
 

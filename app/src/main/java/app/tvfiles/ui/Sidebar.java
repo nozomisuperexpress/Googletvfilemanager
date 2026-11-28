@@ -8,7 +8,9 @@ import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -46,6 +48,8 @@ final class Sidebar extends ScrollView {
         }
     }
 
+    /** Marks the icons of the apps block. */
+    private static final Object APP = new Object();
     private static final ExecutorService SPACE = Executors.newCachedThreadPool();
 
     private final MainActivity host;
@@ -58,6 +62,8 @@ final class Sidebar extends ScrollView {
     private final Map<String, String> space = new HashMap<>();
     private final Set<String> asking = new HashSet<>();
     private List<Places.Volume> volumes = new ArrayList<>();
+    private List<Apps.Info> apps = new ArrayList<>();
+    private static final int APPS_ACROSS = 4;
     private String signature = "";
     private long checked;
     private long spaceAsked;
@@ -91,14 +97,21 @@ final class Sidebar extends ScrollView {
         for (Places.Volume v : volumes) b.append('\n').append(v.path).append(v.name);
         for (Settings.Share s : App.get().settings().shares()) b.append('\n').append(s.id).append(s.label());
         for (Device d : App.get().share().peers()) b.append('\n').append(d.fingerprint).append(d.alias);
+        for (Apps.Info a : apps) b.append('\n').append(a.id).append(a.label);
         return b.toString();
+    }
+
+    /** Looks again at which of the chosen apps are installed. */
+    void appsChanged() {
+        apps = Apps.chosen(host);
+        if (!current().equals(signature)) rebuild();
     }
 
     void rebuild() {
         volumes = App.get().places().volumes();
         signature = current();
         int focused = -1;
-        for (int i = 0; i < list.getChildCount(); i++) if (list.getChildAt(i).isFocused()) focused = i;
+        for (int i = 0; i < list.getChildCount(); i++) if (list.getChildAt(i).hasFocus()) focused = i;
         list.removeAllViews();
         targets.clear();
         menus.clear();
@@ -111,6 +124,9 @@ final class Sidebar extends ScrollView {
         }, null);
         row(R.drawable.ic_home, "Home", null,
                 () -> go(App.get().places().home()), () -> placeMenu(App.get().places().home(), "Home", null));
+        boolean comparing = host.compare() != null && host.compare().on();
+        row(R.drawable.ic_compare, comparing ? "Stop comparing" : "Compare panes", null,
+                () -> host.compare().toggle(), null);
 
         heading("Drives");
         for (Places.Volume v : volumes) {
@@ -119,6 +135,8 @@ final class Sidebar extends ScrollView {
                     () -> placeMenu(root, v.name, null));
             targets.add(new Target(root, null, row));
         }
+
+        appRows(narrow);
 
         heading("Network");
         for (Settings.Share s : App.get().settings().shares()) {
@@ -145,12 +163,61 @@ final class Sidebar extends ScrollView {
         heading("");
         row(R.drawable.ic_settings, "Settings", null, () -> host.actions().settingsMenu(), null);
         row(R.drawable.ic_help, "How to use", null, () -> host.actions().help(), null);
+        row(R.drawable.ic_quit, "Quit", null, host::quit, null);
 
         if (focused >= 0) {
             View again = list.getChildAt(Math.min(focused, list.getChildCount() - 1));
             main.post(again::requestFocus);
         }
         refreshSpace();
+    }
+
+    /** The chosen apps as a block of icons; the heading names the one being pointed at. */
+    private void appRows(boolean narrow) {
+        TextView heading = heading("Apps");
+        int across = narrow ? 1 : APPS_ACROSS;
+        // The last place in the block is for choosing apps.
+        int cells = apps.isEmpty() ? 0 : apps.size() + 1;
+        LinearLayout line = null;
+        for (int i = 0; i < cells; i++) {
+            if (i % across == 0) {
+                line = new LinearLayout(host);
+                list.addView(line);
+            }
+            Apps.Info app = i < apps.size() ? apps.get(i) : null;
+            String label = app == null ? "Choose apps…" : app.label;
+            ImageView icon = new ImageView(host);
+            if (app == null) icon.setImageResource(R.drawable.ic_add);
+            else icon.setImageDrawable(app.icon);
+            int pad = Ui.dp(host, app == null ? 8 : 3);
+            icon.setPadding(pad, pad, pad, pad);
+            icon.setBackground(background());
+            icon.setContentDescription(label);
+            icon.setTooltipText(label);
+            icon.setTag(APP);
+            Runnable menu = app == null ? null : () -> Apps.menu(host, app);
+            Ui.holdable(icon, app == null ? () -> Apps.choose(host) : () -> Apps.open(host, app.id),
+                    menu, null);
+            if (menu != null) menus.put(icon, menu);
+            if (heading != null) {
+                View.OnFocusChangeListener name = (v, has) -> heading.setText(has ? label : "Apps");
+                icon.setOnFocusChangeListener(name);
+                icon.setOnHoverListener((v, event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_HOVER_ENTER) heading.setText(label);
+                    if (event.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) heading.setText("Apps");
+                    return false;
+                });
+            }
+            LinearLayout.LayoutParams p = narrow
+                    ? new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(host, 32))
+                    : new LinearLayout.LayoutParams(0, Ui.dp(host, 36), 1);
+            line.addView(icon, p);
+        }
+        // Empty places keep the icons of a short last line the same size.
+        while (!narrow && line != null && line.getChildCount() < across) {
+            line.addView(new View(host), new LinearLayout.LayoutParams(0, 1, 1));
+        }
+        if (cells == 0) row(R.drawable.ic_add, "Add apps…", null, () -> Apps.choose(host), null);
     }
 
     /** The files explicitly selected in the active pane. */
@@ -183,7 +250,8 @@ final class Sidebar extends ScrollView {
         host.showMenu(m, title);
     }
 
-    private void heading(String text) {
+    /** Adds a section title and returns it, or a dividing line when there is no room for words. */
+    private TextView heading(String text) {
         if (App.get().settings().sidebarNarrow() || text.isEmpty()) {
             View line = new View(host);
             line.setBackgroundColor(0xFF2A303B);
@@ -191,11 +259,13 @@ final class Sidebar extends ScrollView {
                     LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(host, 1));
             p.setMargins(Ui.dp(host, 4), Ui.dp(host, 4), Ui.dp(host, 4), Ui.dp(host, 4));
             list.addView(line, p);
-            return;
+            return null;
         }
         TextView t = Ui.text(host, text, 10, Ui.DIM);
+        t.setEllipsize(TextUtils.TruncateAt.END);
         t.setPadding(Ui.dp(host, 6), Ui.dp(host, 8), 0, Ui.dp(host, 2));
         list.addView(t);
+        return t;
     }
 
     private Drawable background() {
@@ -281,6 +351,16 @@ final class Sidebar extends ScrollView {
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            View at = findFocus();
+            // Within the block of apps, Right moves along the line before leaving.
+            if (at != null && at.getTag() == APP) {
+                ViewGroup line = (ViewGroup) at.getParent();
+                View next = line.getChildAt(line.indexOfChild(at) + 1);
+                if (next != null && next.getTag() == APP) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) next.requestFocus();
+                    return true;
+                }
+            }
             if (event.getAction() == KeyEvent.ACTION_DOWN) host.focusFiles();
             return true;
         }

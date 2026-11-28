@@ -87,6 +87,11 @@ public final class Places {
         if (old != null) new Thread(old::close).start();
     }
 
+    /** Closes every network connection; they reopen when next used. */
+    public synchronized void forgetAll() {
+        for (String id : new ArrayList<>(smb.keySet())) forget(id);
+    }
+
     /** Searches the network for a computer whose address has changed. Blocks. */
     private String relocate(String id) {
         Settings.Share s = share(id);

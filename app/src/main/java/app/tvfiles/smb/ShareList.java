@@ -48,13 +48,9 @@ public final class ShareList {
                 out.sort(String.CASE_INSENSITIVE_ORDER);
                 return out;
             }
-        } catch (RuntimeException e) {
-            throw SmbFs.wrap(e);
-        } catch (IOException e) {
-            throw e;
         } catch (Exception e) {
-            // Closing the pipe or the connection can report its own errors.
-            throw new IOException(e.getMessage(), e);
+            // Closing the pipe or the connection can also report errors.
+            throw new IOException(Explain.of(e, user.isEmpty()), e);
         }
     }
 }

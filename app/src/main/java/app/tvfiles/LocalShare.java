@@ -64,6 +64,8 @@ public final class LocalShare implements Server.Host {
     private volatile String problem;
     private volatile Loc currentFolder;
     private volatile Prompts.Question<Choice> pending;
+    /** Set by Quit: nothing listens until the app is opened again. */
+    private volatile boolean quit;
 
     /** What the person accepted from an incoming offer. */
     private static final class Choice {
@@ -151,6 +153,20 @@ public final class LocalShare implements Server.Host {
 
     // ---- Listening
 
+    void shutdown() {
+        quit = true;
+        control.execute(() -> {
+            stop();
+            peers.clear();
+        });
+    }
+
+    void resume() {
+        if (!quit) return;
+        quit = false;
+        update();
+    }
+
     /** Starts or stops listening to match whether the app is visible or set to run in background. */
     public void update() { control.execute(this::apply); }
 
@@ -164,6 +180,10 @@ public final class LocalShare implements Server.Host {
     }
 
     private void apply() {
+        if (quit) {
+            stop();
+            return;
+        }
         boolean wanted = app.visible() || app.settings().background();
         if (!wanted) {
             if (server != null && server.busy()) return;

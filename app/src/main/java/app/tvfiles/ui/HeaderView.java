@@ -44,7 +44,8 @@ final class HeaderView extends View {
         FileView.checkbox(getContext(), canvas, paint, c.check / 2f, getHeight() / 2f, box);
         title(canvas, "Name", Sorter.Key.NAME, c.check, c.size);
         title(canvas, "Size", Sorter.Key.SIZE, c.size, c.type);
-        title(canvas, c.places ? "Location" : "Type", c.places ? null : Sorter.Key.TYPE, c.type, c.date);
+        title(canvas, c.places ? "Location" : pane.comparing() ? "Compared" : "Type",
+                c.places ? null : Sorter.Key.TYPE, c.type, c.date);
         title(canvas, Virtual.isTrash(t.loc) ? "Deleted" : "Date", Sorter.Key.DATE, c.date, c.width);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(0xFF3A404D);

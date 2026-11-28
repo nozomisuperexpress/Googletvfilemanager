@@ -1,12 +1,18 @@
 package app.tvfiles.net;
 
+import app.tvfiles.core.Progress;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.PortUnreachableException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.function.BiConsumer;
 
 /** Asks a computer for its Windows name (a NetBIOS node status request). */
 public final class NetBios {
@@ -60,6 +66,48 @@ public final class NetBios {
             return parse(Arrays.copyOf(buffer, reply.getLength()), reply.getLength());
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    /**
+     * Asks many computers for their names at once, twice over, and calls answered with the
+     * address and name of each that replies. Blocks for about twice the wait.
+     */
+    static void sweep(Iterable<String> addresses, int port, int waitMs, Progress progress,
+            BiConsumer<String, String> answered) {
+        Set<String> seen = new HashSet<>();
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setSoTimeout(100);
+            byte[] request = request();
+            byte[] buffer = new byte[1024];
+            for (int round = 0; round < 2; round++) {
+                for (String ip : addresses) {
+                    if (progress.isCancelled()) return;
+                    if (seen.contains(ip)) continue;
+                    try {
+                        socket.send(new DatagramPacket(request, request.length,
+                                InetAddress.getByName(ip), port));
+                    } catch (IOException ignored) {
+                        // An unreachable address doesn't stop the others.
+                    }
+                }
+                long end = System.currentTimeMillis() + waitMs;
+                while (!progress.isCancelled() && System.currentTimeMillis() < end) {
+                    DatagramPacket reply = new DatagramPacket(buffer, buffer.length);
+                    try {
+                        socket.receive(reply);
+                    } catch (SocketTimeoutException e) {
+                        continue;
+                    } catch (PortUnreachableException e) {
+                        continue;
+                    }
+                    String name = parse(Arrays.copyOf(buffer, reply.getLength()), reply.getLength());
+                    String ip = reply.getAddress().getHostAddress();
+                    if (name != null && seen.add(ip)) answered.accept(ip, name);
+                }
+            }
+        } catch (IOException ignored) {
+            // The other kinds of search carry on.
         }
     }
 

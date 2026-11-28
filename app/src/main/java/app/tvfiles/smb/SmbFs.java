@@ -80,7 +80,7 @@ public final class SmbFs implements Fs {
             return share;
         } catch (IOException | RuntimeException e) {
             close();
-            throw wrap(e);
+            throw new IOException(Explain.of(e, user.isEmpty()), e);
         }
     }
 
@@ -126,7 +126,7 @@ public final class SmbFs implements Fs {
     }
 
     static IOException wrap(Exception e) {
-        return e instanceof IOException ? (IOException) e : new IOException("Network share: " + e.getMessage(), e);
+        return e instanceof IOException ? (IOException) e : new IOException(Explain.of(e, false), e);
     }
 
     private static String win(String path) {

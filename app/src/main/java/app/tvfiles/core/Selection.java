@@ -137,6 +137,18 @@ public final class Selection {
         }
     }
 
+    /** Selects exactly the named items, ready for more to be added with a remote. */
+    public void select(Collection<String> names) {
+        selected.clear();
+        Set<String> wanted = new HashSet<>(names);
+        for (int i = 0; i < items.size(); i++) {
+            if (!wanted.contains(items.get(i).name)) continue;
+            if (selected.isEmpty()) cursor = anchor = i;
+            selected.add(items.get(i).name);
+        }
+        marking = !selected.isEmpty();
+    }
+
     public void selectAll() {
         for (Entry e : items) selected.add(e.name);
         marking = !selected.isEmpty();

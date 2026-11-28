@@ -75,4 +75,34 @@ public class NetTest {
             assertEquals(Collections.singletonList("127.0.0.1"), found);
         }
     }
+
+    @Test public void asksManyComputersForTheirNames() throws Exception {
+        try (DatagramSocket computer = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+            computer.setSoTimeout(3000);
+            Thread answering = new Thread(() -> {
+                try {
+                    DatagramPacket question = new DatagramPacket(new byte[512], 512);
+                    computer.receive(question);
+                    byte[] answer = reply();
+                    computer.send(new DatagramPacket(answer, answer.length, question.getSocketAddress()));
+                } catch (IOException ignored) {
+                    // The assertion below reports it.
+                }
+            });
+            answering.start();
+            List<String> heard = new ArrayList<>();
+            NetBios.sweep(Collections.singletonList("127.0.0.1"), computer.getLocalPort(), 600,
+                    new Progress(), (ip, name) -> heard.add(ip + " " + name));
+            answering.join();
+            assertEquals(Collections.singletonList("127.0.0.1 DESKTOP-PC"), heard);
+        }
+    }
+
+    @Test public void recognisesComputersAmongDiscoveryReplies() {
+        assertTrue(Wsd.probe("abc").contains("urn:uuid:abc"));
+        assertTrue(Wsd.isComputer("<wsd:ProbeMatches><wsd:ProbeMatch>"
+                + "<wsd:Types>wsdp:Device pub:Computer</wsd:Types></wsd:ProbeMatch></wsd:ProbeMatches>"));
+        assertTrue(!Wsd.isComputer("<wsd:ProbeMatch><wsd:Types>wsdp:Device wprt:PrintDeviceType"));
+        assertTrue(!Wsd.isComputer(Wsd.probe("abc")));
+    }
 }

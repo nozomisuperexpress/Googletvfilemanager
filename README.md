@@ -29,13 +29,15 @@ If the TV has no settings screen for it:
 | Open | OK | Double-click |
 | Actions menu | Hold OK | Right-click |
 | Select several | Play/Pause (or actions menu), then OK; Back clears | Ctrl-click, Shift-click, or drag a box from empty space |
-| Copy / move | Actions menu, to the other pane | Drag to a pane, folder or tab (Ctrl copies, Shift moves) |
+| Copy / move | Actions menu, to the other pane | Drag to a pane, folder or tab (moves; Ctrl copies, Esc cancels) |
+| Delete | Delete button, or actions menu | Delete button (right-click for permanent), or drag to Trash |
 | Other pane | Left / Right at the edge | Click it |
 | Tabs and toolbar | Up from the first row | Click; middle-click closes a tab |
-| Icon size | View button | Ctrl + wheel |
+| Icon size and view | Toolbar buttons | Toolbar buttons, or Ctrl + wheel |
 | Transfer bar | Down from the last row | Click Cancel |
 
-Keyboard: Tab, Backspace, Delete, F2, F5, Ctrl+A, Ctrl+T, Ctrl+W.
+Keyboard: Tab, Backspace, Delete, F2, F5, Alt+Enter (properties), Ctrl+A, Ctrl+T, Ctrl+W,
+Ctrl+E (compare), Ctrl+Q (quit).
 
 ## Features
 
@@ -45,8 +47,13 @@ Keyboard: Tab, Backspace, Delete, F2, F5, Ctrl+A, Ctrl+T, Ctrl+W.
   before they take their final name. A move deletes an original only after that.
   (Sizes are compared, not file contents.)
 - Trash on each local volume. Deleting on a network share is permanent.
+- Properties box with size, contents, dates, picture dimensions, and CRC32, MD5, SHA-1
+  and SHA-256 checksums for checking BIOS and ROM files.
+- Compare panes: marks what is missing, newer or different between the two folders, can
+  select it or show only differences. Files are judged by name, size and date.
+- Icons of chosen apps in the sidebar, and Quit.
 - ZIP and 7z extraction, including passwords and split `.7z.001` sets.
-- SMB 2/3 network shares, entered by server and share name.
+- SMB 2/3 network shares, found on the network or typed in by server and share name.
 - LocalSend (protocol v2): receive and send files and folders, optional PIN, manual IP.
 
 ## Limits
