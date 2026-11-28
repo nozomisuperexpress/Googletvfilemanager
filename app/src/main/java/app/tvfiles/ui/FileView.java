@@ -68,7 +68,9 @@ final class FileView extends View {
     private long typedAt;
 
     /** OK, or the mouse button, has been held long enough to open the actions menu. */
-    private final Runnable held = () -> {
+    private final Runnable held = this::held;
+
+    private void held() {
         if (holdStart == 0) return;
         holdStart = 0;
         invalidate();
@@ -80,7 +82,7 @@ final class FileView extends View {
             changed();
         }
         host.actions().menu(pane, selection().cursorEntry() == null, false);
-    };
+    }
 
     /** Clearing waits a moment, because pressing a button first reports that the pointer left. */
     private final Runnable clearHover = () -> {

@@ -188,10 +188,13 @@ final class MenuOverlay extends FrameLayout {
         int x0, y0, w, h;
         int scroll;
 
-        final Runnable follow = () -> {
-            if (highlight >= 0 && this.menu.items.get(highlight).sub != null) openSub(this, highlight, false);
+        /** Opens or closes submenus a moment after the highlight moves. */
+        final Runnable follow = this::follow;
+
+        private void follow() {
+            if (highlight >= 0 && menu.items.get(highlight).sub != null) openSub(this, highlight, false);
             else if (panels.indexOf(this) >= 0) closeBelow(panels.indexOf(this));
-        };
+        }
 
         Panel(MenuList menu) {
             super(MenuOverlay.this.getContext());
