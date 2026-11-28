@@ -1,0 +1,91 @@
+name: Emulator test
+
+# Runs the real app on a virtual Android 14 screen. It is separate from the APK build,
+# which stays quick. Start it from the Actions page, or by changing the test.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - app/src/androidTest/**
+      - .github/workflows/emulator.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: system-images;android-34;default;x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build
+        shell: bash
+        run: ./gradlew assembleDebug assembleDebugAndroidTest 2>&1 | tee build.log
+      - name: Start a file share
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba p7zip-full > /dev/null
+          sudo useradd -M tv
+          printf 'secret\nsecret\n' | sudo smbpasswd -a -s tv
+          sudo mkdir -p /srv/media
+          sudo chown tv /srv/media
+          printf '[global]\n  server role = standalone server\n  server min protocol = SMB2\n[media]\n  path = /srv/media\n  read only = no\n' | sudo tee /etc/samba/smb.conf > /dev/null
+          sudo systemctl restart smbd
+          echo hidden > inside.txt
+          7z a -psecret -mhe=on smoke-secret.7z inside.txt > /dev/null
+      - name: Start the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools=$ANDROID_HOME/cmdline-tools/latest/bin
+          (yes || true) | $tools/sdkmanager --licenses > /dev/null
+          $tools/sdkmanager "$IMAGE" emulator platform-tools > /dev/null
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          mkdir -p $ANDROID_AVD_HOME
+          echo no | $tools/avdmanager create avd -n tv -k "$IMAGE" -d tv_1080p
+          nohup $ANDROID_HOME/emulator/emulator -avd tv -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 > emulator.log 2>&1 &
+          adb=$ANDROID_HOME/platform-tools/adb
+          timeout 420 $adb wait-for-device
+          timeout 420 bash -c "until [ \"\$($adb shell getprop sys.boot_completed | tr -d '\r')\" = 1 ]; do sleep 5; done"
+          sleep 20
+      - name: Run the app
+        shell: bash
+        run: |
+          adb=$ANDROID_HOME/platform-tools/adb
+          $adb shell settings put global hide_error_dialogs 1
+          $adb shell input keyevent KEYCODE_WAKEUP
+          $adb shell wm dismiss-keyguard
+          $adb install -r app/build/outputs/apk/debug/app-debug.apk
+          $adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          $adb shell appops set --uid app.tvfiles MANAGE_EXTERNAL_STORAGE allow
+          $adb shell mkdir -p /sdcard/Download
+          $adb push smoke-secret.7z /sdcard/Download/ > /dev/null
+          $adb logcat -c
+          timeout 600 $adb shell am instrument -w app.tvfiles.test/app.tvfiles.ui.Smoke | tee smoke.log
+          grep -q 'ALL PASSED' smoke.log
+      - name: Report
+        if: always()
+        run: |
+          escape() { sed 's/%/%25/g' | tr -d '\r' | awk '{printf "%s%%0A", $0}'; }
+          if [ -f smoke.log ]; then
+            echo "::notice title=Smoke test::$(grep -E '^(PASS|FAIL|INFO|ALL|[0-9]+ STEP|INSTRUMENTATION)' smoke.log | head -c 30000 | escape)"
+            adb=$ANDROID_HOME/platform-tools/adb
+            crash=$($adb logcat -d -v brief AndroidRuntime:E Smoke:W TVFiles:W '*:S' | grep -v '^---' | head -c 30000 | escape)
+            if [ -n "$crash" ]; then echo "::warning title=Device log::$crash"; fi
+          elif [ -f build.log ]; then
+            echo "::error title=Build log::$(grep -E -A4 'error:|What went wrong' build.log | head -c 30000 | escape)"
+            tail -c 3000 emulator.log 2>/dev/null | escape | sed 's/^/::notice title=Emulator::/' || true
+          fi

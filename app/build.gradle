@@ -16,6 +16,7 @@ android {
         ndk {
             abiFilters 'armeabi-v7a'
         }
+        testInstrumentationRunner 'app.tvfiles.ui.Smoke'
     }
 
     signingConfigs {
@@ -30,6 +31,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Only the test build also runs on the emulator used by the smoke test.
+            ndk {
+                abiFilters 'x86_64'
+            }
+        }
         release {
             signingConfig = signingConfigs.sideload
             minifyEnabled = false

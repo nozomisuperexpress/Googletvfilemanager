@@ -1,0 +1,796 @@
+package app.tvfiles.ui;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.EditText;
+import app.tvfiles.App;
+import app.tvfiles.Settings;
+import app.tvfiles.core.Entry;
+import app.tvfiles.core.Loc;
+import app.tvfiles.core.Virtual;
+import app.tvfiles.localsend.Device;
+import app.tvfiles.smb.ShareList;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * Drives the real app on an emulator with mouse and remote input and checks what happens to the
+ * files. It needs no test libraries. A file share named "media" is expected on the computer
+ * running the emulator.
+ */
+public final class Smoke extends Instrumentation {
+    private static final String TAG = "Smoke";
+    private static final int CTRL = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+    private static final String SERVER = "10.0.2.2";
+
+    private final StringBuilder report = new StringBuilder();
+    private int failed;
+    private MainActivity activity;
+    private PaneView leftPane, rightPane;
+    private File base, left, right;
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private interface Check {
+        boolean ok() throws Exception;
+    }
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override public void onStart() {
+        try {
+            prepare();
+            Intent intent = new Intent(getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity = (MainActivity) startActivitySync(intent);
+            SystemClock.sleep(3000);
+            leftPane = ui(() -> activity.activePane());
+            rightPane = ui(() -> activity.other(leftPane));
+            runAll();
+        } catch (Throwable t) {
+            fail("start", t);
+        }
+        report.append(failed == 0 ? "ALL PASSED\n" : failed + " STEP(S) FAILED\n");
+        Bundle out = new Bundle();
+        out.putString("stream", "\n" + report);
+        finish(Activity.RESULT_OK, out);
+    }
+
+    // ---- The steps
+
+    private void runAll() {
+        step("window and layout", () -> {
+            waitFor("window focus", () -> activity.hasWindowFocus());
+            String sizes = ui(() -> {
+                View root = (View) field(activity, "root");
+                ViewGroup bar = (ViewGroup) ((View) field(leftPane, "back")).getParent();
+                return "screen " + root.getWidth() + "x" + root.getHeight() + ", panes "
+                        + leftPane.getWidth() + "+" + rightPane.getWidth() + ", toolbar needs "
+                        + bar.getWidth() + " of " + ((View) bar.getParent()).getWidth()
+                        + ", density " + activity.getResources().getDisplayMetrics().density;
+            });
+            report.append("INFO ").append(sizes).append('\n');
+        });
+        step("open folders", () -> {
+            show(leftPane, left);
+            show(rightPane, right);
+            check(has(leftPane, "a.txt") && has(leftPane, "Folder"), "listing is incomplete");
+        });
+        step("remote: press OK opens a folder, Back goes up", () -> {
+            cursor(leftPane, "Folder");
+            key(KeyEvent.KEYCODE_DPAD_CENTER, 0);
+            waitFor("inside Folder", () -> leftPane.tab().loc.path.endsWith("/Folder"));
+            loaded(leftPane);
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("back up", () -> leftPane.tab().loc.path.equals(left.getPath()));
+            loaded(leftPane);
+        });
+        step("remote: holding OK shows the large menu", () -> {
+            cursor(leftPane, "a.txt");
+            hold(KeyEvent.KEYCODE_DPAD_CENTER, 2700);
+            waitFor("a dialog", () -> !activity.hasWindowFocus());
+            check(findText("Move to other pane") != null, "the menu has no Move entry");
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("dialog closed", () -> activity.hasWindowFocus());
+        });
+        step("mouse: right-click shows a popup menu", () -> {
+            rightClick(item(leftPane, "a.txt"));
+            waitFor("popup", this::popupOpen);
+            check(ui(activity::hasWindowFocus), "the popup should not be a dialog");
+            key(KeyEvent.KEYCODE_ESCAPE, 0);
+            waitFor("popup closed", () -> !popupOpen());
+            rightClick(inside(rightPane.files, 0.5f, 0.8f));
+            waitFor("popup on empty space", this::popupOpen);
+            key(KeyEvent.KEYCODE_ESCAPE, 0);
+            waitFor("popup closed", () -> !popupOpen());
+        });
+        step("popup Copy, then Ctrl+V in the other pane", () -> {
+            rightClick(item(leftPane, "a.txt"));
+            waitFor("popup", this::popupOpen);
+            click(popupRow("Copy"));
+            waitFor("clipboard", () -> App.get().clipboard().size() == 1);
+            click(inside(rightPane.files, 0.5f, 0.8f));
+            key(KeyEvent.KEYCODE_V, CTRL);
+            waitFor("pasted file", () -> new File(right, "a.txt").isFile() && has(rightPane, "a.txt"));
+            check(new File(left, "a.txt").isFile(), "the original went missing");
+            check(new File(right, "a.txt").delete(), "cleanup");
+            show(rightPane, right);
+        });
+        step("checkboxes in icon view", () -> {
+            clear(leftPane);
+            for (String name : new String[] {"a.txt", "b.txt"}) {
+                int[] box = gridBox(leftPane, name);
+                hover(box);
+                click(box);
+                SystemClock.sleep(150);
+            }
+            check(selected(leftPane) == 2, "expected 2 selected, got " + selected(leftPane));
+        });
+        step("details view: checkboxes, select all, Ctrl-click and box", () -> {
+            ui(() -> {
+                leftPane.setGrid(false);
+                return null;
+            });
+            SystemClock.sleep(500);
+            int[] b = item(leftPane, "b.txt");
+            int[] box = {origin(leftPane.files)[0] + dp(15), b[1]};
+            click(box);
+            check(selected(leftPane) == 1, "unticking b left " + selected(leftPane));
+            View header = (View) field(leftPane, "header");
+            int[] all = {origin(header)[0] + dp(15), center(header)[1]};
+            click(all);
+            check(selected(leftPane) == count(leftPane), "select all gave " + selected(leftPane));
+            SystemClock.sleep(500);
+            click(all);
+            check(selected(leftPane) == 0, "clear all left " + selected(leftPane));
+            click(item(leftPane, "a.txt"));
+            SystemClock.sleep(500);
+            mouseClick(item(leftPane, "c.txt"), MotionEvent.BUTTON_PRIMARY, CTRL);
+            check(selected(leftPane) == 2, "Ctrl-click gave " + selected(leftPane));
+            clear(leftPane);
+            int[] from = inside(leftPane.files, 0.6f, 0.9f);
+            drag(from, item(leftPane, "a.txt"), 0);
+            check(selected(leftPane) >= 2, "box selected " + selected(leftPane));
+            clear(leftPane);
+        });
+        step("mouse drag moves two files", () -> {
+            tick("a.txt");
+            tick("b.txt");
+            drag(item(leftPane, "a.txt"), inside(rightPane.files, 0.5f, 0.5f), 0);
+            waitFor("moved", () -> new File(right, "a.txt").isFile() && new File(right, "b.txt").isFile()
+                    && !new File(left, "a.txt").exists() && !new File(left, "b.txt").exists());
+            check(!popupOpen() && ui(activity::hasWindowFocus), "dropping should not ask anything");
+        });
+        step("Ctrl+Z undoes the move", () -> {
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("moved back", () -> new File(left, "a.txt").isFile() && new File(left, "b.txt").isFile()
+                    && !new File(right, "a.txt").exists());
+            settle();
+        });
+        step("Ctrl+drag copies", () -> {
+            clear(leftPane);
+            drag(item(leftPane, "c.txt"), inside(rightPane.files, 0.5f, 0.5f), CTRL);
+            waitFor("copied", () -> new File(right, "c.txt").isFile() && new File(left, "c.txt").isFile());
+            key(KeyEvent.KEYCODE_SHIFT_LEFT, 0);
+            settle();
+        });
+        step("drag onto a folder", () -> {
+            clear(leftPane);
+            drag(item(leftPane, "b.txt"), item(leftPane, "Folder"), 0);
+            waitFor("inside the folder", () -> new File(left, "Folder/b.txt").isFile());
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("undone", () -> new File(left, "b.txt").isFile());
+            settle();
+        });
+        step("drag onto the trash button, open the trash, drag back out", () -> {
+            clear(rightPane);
+            drag(item(rightPane, "c.txt"), center((View) field(leftPane, "trash")), 0);
+            waitFor("gone to trash", () -> !new File(right, "c.txt").exists());
+            settle();
+            click(center((View) field(leftPane, "trash")));
+            waitFor("trash open", () -> Virtual.isTrash(leftPane.tab().loc));
+            loaded(leftPane);
+            waitFor("file listed in trash", () -> has(leftPane, "c.txt"));
+            drag(item(leftPane, "c.txt"), inside(rightPane.files, 0.5f, 0.5f), 0);
+            waitFor("dragged out", () -> new File(right, "c.txt").isFile());
+            settle();
+            show(leftPane, left);
+        });
+        step("Delete key moves to trash and undo restores", () -> {
+            clear(leftPane);
+            click(item(leftPane, "c.txt"));
+            key(KeyEvent.KEYCODE_FORWARD_DEL, 0);
+            waitFor("trashed", () -> !new File(left, "c.txt").exists());
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("restored", () -> new File(left, "c.txt").isFile());
+            settle();
+        });
+        step("New folder button names it in place", () -> {
+            click(center((View) field(leftPane, "newFolder")));
+            waitFor("name box", () -> leftPane.renaming());
+            type(leftPane, "Made");
+            waitFor("folder renamed", () -> new File(left, "Made").isDirectory());
+            settle();
+        });
+        step("F2 renames and undo reverts", () -> {
+            clear(leftPane);
+            click(item(leftPane, "a.txt"));
+            key(KeyEvent.KEYCODE_F2, 0);
+            waitFor("name box", () -> leftPane.renaming());
+            type(leftPane, "renamed.txt");
+            waitFor("renamed", () -> new File(left, "renamed.txt").isFile());
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("reverted", () -> new File(left, "a.txt").isFile());
+            settle();
+        });
+        step("tabs with Ctrl+T and Ctrl+W", () -> {
+            click(inside(leftPane.files, 0.9f, 0.9f));
+            key(KeyEvent.KEYCODE_T, CTRL);
+            waitFor("second tab", () -> leftPane.tabCount() == 2);
+            loaded(leftPane);
+            key(KeyEvent.KEYCODE_W, CTRL);
+            waitFor("one tab", () -> leftPane.tabCount() == 1);
+            settle();
+        });
+        step("unzip", () -> extract("archive.zip", "archive/dir/deep.txt", null));
+        step("unpack a password-protected 7z", () -> {
+            if (new File(base, "secret.7z").isFile()) extract("secret.7z", "secret/inside.txt", "secret");
+        });
+        step("search", () -> {
+            ui(() -> {
+                rightPane.navigate(Virtual.search(new Loc("local", right.getPath()), "deep"), null);
+                return null;
+            });
+            loaded(rightPane);
+            waitFor("a result", () -> has(rightPane, "deep.txt"));
+            show(rightPane, right);
+        });
+        step("picture viewer", () -> {
+            cursor(leftPane, "pic.png");
+            key(KeyEvent.KEYCODE_DPAD_CENTER, 0);
+            waitFor("viewer", () -> !activity.hasWindowFocus());
+            SystemClock.sleep(1000);
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("viewer closed", () -> activity.hasWindowFocus());
+        });
+        step("settings and help dialogs", () -> {
+            ui(() -> {
+                activity.actions().settingsMenu();
+                return null;
+            });
+            waitFor("settings", () -> !activity.hasWindowFocus());
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
+            ui(() -> {
+                activity.actions().help();
+                return null;
+            });
+            waitFor("help", () -> !activity.hasWindowFocus());
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
+        });
+        step("LocalSend screen pages", () -> {
+            ui(() -> {
+                activity.showLocalSend(new ArrayList<>());
+                return null;
+            });
+            SystemClock.sleep(1000);
+            View screen = (View) field(activity, "localSend");
+            View[] tabs = (View[]) field(screen, "tabs");
+            for (View tab : tabs) {
+                click(center(tab));
+                SystemClock.sleep(800);
+            }
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> screen.getVisibility() != View.VISIBLE);
+        });
+        step("LocalSend: send to itself with Quick Save", () -> {
+            File received = new File(base, "received");
+            App.get().settings().setReceiveFolder(new Loc("local", received.getPath()));
+            App.get().settings().setQuickSave(Settings.QuickSave.EVERYONE);
+            Device self = App.get().share().find("127.0.0.1");
+            ui(() -> {
+                activity.actions().send(self, Collections.singletonList(
+                        new Loc("local", new File(left, "a.txt").getPath())));
+                return null;
+            });
+            waitFor("received file", 30000, () -> new File(received, "a.txt").isFile());
+            settle();
+        });
+        step("LocalSend: incoming offer asks first", () -> {
+            File received = new File(base, "received");
+            App.get().settings().setQuickSave(Settings.QuickSave.OFF);
+            Device self = App.get().share().find("127.0.0.1");
+            ui(() -> {
+                activity.actions().send(self, Collections.singletonList(
+                        new Loc("local", new File(left, "b.txt").getPath())));
+                return null;
+            });
+            waitFor("question", 30000, () -> findText("Accept") != null);
+            pressText("Accept");
+            waitFor("received file", 30000, () -> new File(received, "b.txt").isFile());
+            settle();
+            ui(() -> {
+                activity.showLocalSend(new ArrayList<>());
+                return null;
+            });
+            View screen = (View) field(activity, "localSend");
+            click(center(((View[]) field(screen, "tabs"))[2]));
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_BACK, 0);
+        });
+        step("network computer search dialog", () -> {
+            ui(() -> {
+                NetworkUi.find(activity);
+                return null;
+            });
+            waitFor("dialog", () -> !activity.hasWindowFocus());
+            SystemClock.sleep(4000);
+            key(KeyEvent.KEYCODE_BACK, 0);
+            waitFor("closed", () -> activity.hasWindowFocus());
+        });
+        step("list a computer's shared folders", () -> {
+            List<String> shares = ShareList.of(SERVER, 445, "tv", "secret", "");
+            check(shares.contains("media"), "got " + shares);
+        });
+        step("browse and copy on a network share", () -> {
+            Settings.Share share = new Settings.Share();
+            share.id = "smb-smoke";
+            share.host = SERVER;
+            share.share = "media";
+            share.user = "tv";
+            share.password = "secret";
+            ui(() -> {
+                App.get().settings().setShares(new ArrayList<>(Collections.singletonList(share)));
+                activity.applySettings();
+                rightPane.navigate(new Loc(share.id, "/"), null);
+                return null;
+            });
+            loaded(rightPane);
+            check(rightPane.tab().error == null, String.valueOf(rightPane.tab().error));
+            ui(() -> {
+                activity.actions().transfer(Collections.singletonList(
+                        new Loc("local", new File(left, "b.txt").getPath())), rightPane.tab().loc, false);
+                return null;
+            });
+            waitFor("file on the share", 30000, () -> has(rightPane, "b.txt"));
+            settle();
+            clear(rightPane);
+            drag(item(rightPane, "b.txt"), item(leftPane, "Folder"), 0);
+            waitFor("moved off the share", 30000, () -> new File(left, "Folder/b.txt").isFile()
+                    && !has(rightPane, "b.txt"));
+            settle();
+        });
+        step("restart keeps working", () -> {
+            ui(() -> {
+                activity.recreate();
+                return null;
+            });
+            SystemClock.sleep(3000);
+        });
+    }
+
+    private void extract(String archive, String expected, String password) throws Exception {
+        if (new File(base, archive).isFile()) {
+            File from = new File(base, archive);
+            check(from.renameTo(new File(left, archive)), "couldn't place the archive");
+            show(leftPane, left);
+        }
+        show(rightPane, right);
+        Method method = Actions.class.getDeclaredMethod("extract", List.class, Loc.class, boolean.class);
+        method.setAccessible(true);
+        Loc item = new Loc("local", new File(left, archive).getPath());
+        ui(() -> method.invoke(activity.actions(), Collections.singletonList(item),
+                new Loc("local", right.getPath()), true));
+        if (password != null) {
+            waitFor("password question", 20000, () -> findText("Password for") != null);
+            SystemClock.sleep(500);
+            sendStringSync(password);
+            pressText("Extract");
+        }
+        waitFor("extracted " + expected, 20000, () -> new File(right, expected).isFile());
+        settle();
+    }
+
+    // ---- Support
+
+    private void prepare() throws IOException {
+        File storage = Environment.getExternalStorageDirectory();
+        base = new File(storage, "SmokeTest");
+        left = new File(base, "left");
+        right = new File(base, "right");
+        check(left.isDirectory() || left.mkdirs(), "no storage access");
+        check(right.isDirectory() || right.mkdirs(), "no storage access");
+        new File(left, "Folder").mkdir();
+        write(new File(left, "a.txt"), "a");
+        write(new File(left, "b.txt"), "bb");
+        write(new File(left, "c.txt"), "ccc");
+        try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(new File(left, "archive.zip")))) {
+            for (String name : new String[] {"inside.txt", "dir/deep.txt"}) {
+                zip.putNextEntry(new ZipEntry(name));
+                zip.write(name.getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        }
+        Bitmap picture = Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888);
+        picture.eraseColor(0xFF3366CC);
+        try (FileOutputStream out = new FileOutputStream(new File(left, "pic.png"))) {
+            picture.compress(Bitmap.CompressFormat.PNG, 100, out);
+        }
+        // An encrypted archive can't be made here, so the workflow supplies one.
+        File supplied = new File(storage, "Download/smoke-secret.7z");
+        if (supplied.canRead()) {
+            try (FileOutputStream out = new FileOutputStream(new File(base, "secret.7z"))) {
+                java.nio.file.Files.copy(supplied.toPath(), out);
+            }
+        } else {
+            report.append("INFO no 7z archive supplied\n");
+        }
+    }
+
+    private static void write(File file, String text) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private void step(String name, Step step) {
+        Log.i(TAG, "step: " + name);
+        try {
+            step.run();
+            report.append("PASS ").append(name).append('\n');
+        } catch (Throwable t) {
+            fail(name, t);
+        }
+        try {
+            recover();
+        } catch (Throwable t) {
+            Log.w(TAG, "recover", t);
+        }
+    }
+
+    private void fail(String name, Throwable t) {
+        failed++;
+        while (t.getCause() != null) t = t.getCause();
+        Log.w(TAG, name, t);
+        StringBuilder where = new StringBuilder();
+        int shown = 0;
+        for (StackTraceElement e : t.getStackTrace()) {
+            if (e.getClassName().startsWith("app.tvfiles") && shown++ < 4) {
+                where.append(" @").append(e.getFileName()).append(':').append(e.getLineNumber());
+            }
+        }
+        report.append("FAIL ").append(name).append(": ").append(t).append(where).append('\n');
+    }
+
+    /** Closes whatever a failed step left open. */
+    private void recover() throws Exception {
+        if (activity == null) return;
+        for (int i = 0; i < 4; i++) {
+            if (popupOpen()) {
+                key(KeyEvent.KEYCODE_ESCAPE, 0);
+            } else if (!ui(activity::hasWindowFocus)) {
+                key(KeyEvent.KEYCODE_BACK, 0);
+            } else if (((View) field(activity, "localSend")).getVisibility() == View.VISIBLE) {
+                ui(() -> {
+                    activity.hideLocalSend();
+                    return null;
+                });
+            } else {
+                break;
+            }
+            SystemClock.sleep(600);
+        }
+        if (leftPane.renaming()) {
+            ui(() -> {
+                leftPane.endRename(false);
+                return null;
+            });
+        }
+        SystemClock.sleep(300);
+    }
+
+    private <T> T ui(Callable<T> work) throws Exception {
+        FutureTask<T> task = new FutureTask<>(work);
+        runOnMainSync(task);
+        return task.get();
+    }
+
+    private static void check(boolean ok, String why) {
+        if (!ok) throw new AssertionError(why);
+    }
+
+    private void waitFor(String what, Check check) throws Exception {
+        waitFor(what, 10000, check);
+    }
+
+    private void waitFor(String what, long millis, Check check) throws Exception {
+        long end = SystemClock.uptimeMillis() + millis;
+        while (!ui(check::ok)) {
+            if (SystemClock.uptimeMillis() > end) throw new AssertionError("Timed out waiting for " + what);
+            SystemClock.sleep(150);
+        }
+    }
+
+    /** Waits for background jobs and the reload that follows them. */
+    private void settle() throws Exception {
+        waitFor("jobs to finish", 30000, () -> App.get().jobs().active().isEmpty());
+        SystemClock.sleep(900);
+        loaded(leftPane);
+        loaded(rightPane);
+    }
+
+    private void loaded(PaneView pane) throws Exception {
+        waitFor("folder to load", 20000, () -> !pane.tab().loading);
+        SystemClock.sleep(300);
+    }
+
+    private void show(PaneView pane, File folder) throws Exception {
+        ui(() -> {
+            pane.navigate(new Loc("local", folder.getPath()), null);
+            pane.reload();
+            return null;
+        });
+        loaded(pane);
+    }
+
+    private static boolean has(PaneView pane, String name) {
+        return pane.tab().selection.indexOf(name) >= 0;
+    }
+
+    private int selected(PaneView pane) throws Exception {
+        SystemClock.sleep(200);
+        return ui(() -> pane.tab().selection.count());
+    }
+
+    private int count(PaneView pane) throws Exception {
+        return ui(() -> pane.tab().selection.items().size());
+    }
+
+    private void clear(PaneView pane) throws Exception {
+        ui(() -> {
+            pane.tab().selection.clear();
+            pane.updateStatus();
+            pane.files.invalidate();
+            return null;
+        });
+        SystemClock.sleep(500);
+    }
+
+    private void cursor(PaneView pane, String name) throws Exception {
+        ui(() -> {
+            pane.files.requestFocus();
+            pane.tab().selection.clear();
+            check(has(pane, name), name + " is not listed");
+            pane.tab().selection.focus(name);
+            pane.files.refresh(true);
+            return null;
+        });
+        SystemClock.sleep(300);
+    }
+
+    private void tick(String name) throws Exception {
+        int[] at = item(leftPane, name);
+        click(new int[] {origin(leftPane.files)[0] + dp(15), at[1]});
+        SystemClock.sleep(200);
+    }
+
+    private int dp(float v) { return Ui.dp(activity, v); }
+
+    private int[] origin(View view) throws Exception {
+        return ui(() -> {
+            int[] at = new int[2];
+            view.getLocationOnScreen(at);
+            return at;
+        });
+    }
+
+    private int[] inside(View view, float x, float y) throws Exception {
+        return ui(() -> {
+            int[] at = new int[2];
+            view.getLocationOnScreen(at);
+            at[0] += Math.round(view.getWidth() * x);
+            at[1] += Math.round(view.getHeight() * y);
+            return at;
+        });
+    }
+
+    private int[] center(View view) throws Exception { return inside(view, 0.5f, 0.5f); }
+
+    private int[] item(PaneView pane, String name) throws Exception {
+        return ui(() -> {
+            int i = pane.tab().selection.indexOf(name);
+            check(i >= 0, name + " is not listed");
+            pane.files.reveal(i);
+            return pane.files.screenPoint(i);
+        });
+    }
+
+    /** The checkbox in the corner of an item in icon view. */
+    private int[] gridBox(PaneView pane, String name) throws Exception {
+        int[] middle = item(pane, name);
+        return ui(() -> {
+            int[] at = new int[2];
+            pane.files.getLocationOnScreen(at);
+            android.graphics.Rect r = pane.files.nameRect(pane.tab().selection.indexOf(name));
+            int top = 2 * (middle[1] - at[1]) - r.bottom;
+            return new int[] {at[0] + r.left + dp(12), at[1] + top + dp(12)};
+        });
+    }
+
+    private boolean popupOpen() throws Exception {
+        MenuOverlay menus = (MenuOverlay) field(activity, "menus");
+        return menus.isOpen();
+    }
+
+    /** Where a labelled row of the open popup menu is on the screen. */
+    private int[] popupRow(String label) throws Exception {
+        SystemClock.sleep(300);
+        return ui(() -> {
+            View menus = (View) field(activity, "menus");
+            Object panel = ((List<?>) field(menus, "panels")).get(0);
+            MenuList list = (MenuList) field(panel, "menu");
+            Method rowTop = panel.getClass().getDeclaredMethod("rowTop", int.class);
+            rowTop.setAccessible(true);
+            for (int i = 0; i < list.items.size(); i++) {
+                if (list.items.get(i).label.equals(label)) {
+                    int[] at = new int[2];
+                    ((View) panel).getLocationOnScreen(at);
+                    at[0] += dp(40);
+                    at[1] += (Integer) rowTop.invoke(panel, i) + dp(14);
+                    return at;
+                }
+            }
+            throw new AssertionError("No menu entry " + label);
+        });
+    }
+
+    private void type(PaneView pane, String name) throws Exception {
+        SystemClock.sleep(500);
+        ui(() -> {
+            ((EditText) field(pane, "editor")).setText(name);
+            return null;
+        });
+        key(KeyEvent.KEYCODE_ENTER, 0);
+    }
+
+    private static Object field(Object of, String name) throws Exception {
+        for (Class<?> c = of.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(of);
+            } catch (NoSuchFieldException ignored) {
+                // Look in the parent class.
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private AccessibilityNodeInfo findText(String text) {
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        if (root == null) return null;
+        List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(text);
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    private void pressText(String text) throws Exception {
+        SystemClock.sleep(400);
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        check(root != null, "no window");
+        for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(text)) {
+            if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
+        }
+        throw new AssertionError("No button " + text);
+    }
+
+    // ---- Input
+
+    private void inject(InputEvent event) {
+        check(getUiAutomation().injectInputEvent(event, true), "input was refused");
+    }
+
+    private static KeyEvent keyEvent(long down, int action, int code, int meta) {
+        return new KeyEvent(down, SystemClock.uptimeMillis(), action, code, 0, meta,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+    }
+
+    private void key(int code, int meta) {
+        long down = SystemClock.uptimeMillis();
+        inject(keyEvent(down, KeyEvent.ACTION_DOWN, code, meta));
+        inject(keyEvent(down, KeyEvent.ACTION_UP, code, meta));
+        SystemClock.sleep(250);
+    }
+
+    private void hold(int code, long millis) {
+        long down = SystemClock.uptimeMillis();
+        inject(keyEvent(down, KeyEvent.ACTION_DOWN, code, 0));
+        SystemClock.sleep(millis);
+        inject(keyEvent(down, KeyEvent.ACTION_UP, code, 0));
+        SystemClock.sleep(250);
+    }
+
+    private void mouse(long down, int action, float x, float y, int buttons, int meta) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        pointer.id = 0;
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = x;
+        at.y = y;
+        at.pressure = buttons != 0 ? 1 : 0;
+        at.size = 1;
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1,
+                new MotionEvent.PointerProperties[] {pointer}, new MotionEvent.PointerCoords[] {at},
+                meta, buttons, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        inject(event);
+        event.recycle();
+    }
+
+    private void hover(int[] p) {
+        mouse(SystemClock.uptimeMillis(), MotionEvent.ACTION_HOVER_MOVE, p[0], p[1], 0, 0);
+        SystemClock.sleep(200);
+    }
+
+    private void mouseClick(int[] p, int button, int meta) {
+        long down = SystemClock.uptimeMillis();
+        mouse(down, MotionEvent.ACTION_DOWN, p[0], p[1], button, meta);
+        SystemClock.sleep(60);
+        mouse(down, MotionEvent.ACTION_UP, p[0], p[1], 0, meta);
+        SystemClock.sleep(350);
+    }
+
+    private void click(int[] p) { mouseClick(p, MotionEvent.BUTTON_PRIMARY, 0); }
+
+    private void rightClick(int[] p) {
+        SystemClock.sleep(300);
+        mouseClick(p, MotionEvent.BUTTON_SECONDARY, 0);
+    }
+
+    private void drag(int[] from, int[] to, int meta) {
+        SystemClock.sleep(500);
+        long down = SystemClock.uptimeMillis();
+        mouse(down, MotionEvent.ACTION_DOWN, from[0], from[1], MotionEvent.BUTTON_PRIMARY, meta);
+        for (int i = 1; i <= 12; i++) {
+            SystemClock.sleep(30);
+            mouse(down, MotionEvent.ACTION_MOVE, from[0] + (to[0] - from[0]) * i / 12f,
+                    from[1] + (to[1] - from[1]) * i / 12f, MotionEvent.BUTTON_PRIMARY, meta);
+        }
+        SystemClock.sleep(200);
+        mouse(down, MotionEvent.ACTION_UP, to[0], to[1], 0, meta);
+        SystemClock.sleep(350);
+    }
+}
