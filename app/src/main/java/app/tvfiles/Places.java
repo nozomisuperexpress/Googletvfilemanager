@@ -8,12 +8,19 @@ import app.tvfiles.core.Fs;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.LocalFs;
 import app.tvfiles.core.PathUtil;
+import app.tvfiles.core.Progress;
+import app.tvfiles.core.Trash;
+import app.tvfiles.core.Virtual;
+import app.tvfiles.net.NetBios;
+import app.tvfiles.net.Scanner;
 import app.tvfiles.smb.SmbFs;
+import android.util.Log;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Every storage the app can browse: device volumes and saved network shares. */
 public final class Places {
@@ -65,7 +72,8 @@ public final class Places {
         if (existing != null) return existing;
         for (Settings.Share s : settings.shares()) {
             if (s.id.equals(id)) {
-                SmbFs fs = new SmbFs(s.id, s.host, s.share, s.user, s.password, s.domain);
+                SmbFs fs = new SmbFs(s.id, s.host, s.share, s.user, s.password, s.domain,
+                        () -> relocate(s.id));
                 smb.put(id, fs);
                 return fs;
             }
@@ -79,6 +87,31 @@ public final class Places {
         if (old != null) new Thread(old::close).start();
     }
 
+    /** Searches the network for a computer whose address has changed. Blocks. */
+    private String relocate(String id) {
+        Settings.Share s = share(id);
+        if (s == null || s.computer.isEmpty()) return null;
+        int port = SmbFs.port(s.host);
+        AtomicReference<String> found = new AtomicReference<>();
+        Progress progress = new Progress();
+        Scanner.scan(Scanner.targets(), port, progress, (ip, name) -> {
+            if (NetBios.same(name, s.computer)) {
+                found.set(ip);
+                progress.cancel();
+            }
+        });
+        if (found.get() == null) return null;
+        String address = port == Scanner.SMB_PORT ? found.get() : found.get() + ":" + port;
+        List<Settings.Share> all = settings.shares();
+        for (Settings.Share x : all) if (x.id.equals(id)) x.host = address;
+        try {
+            settings.setShares(all);
+        } catch (Exception e) {
+            Log.w("TVFiles", "Saving the new address", e);
+        }
+        return address;
+    }
+
     private Settings.Share share(String id) {
         for (Settings.Share s : settings.shares()) if (s.id.equals(id)) return s;
         return null;
@@ -86,6 +119,8 @@ public final class Places {
 
     /** Short name for a tab. */
     public String title(Loc loc) {
+        if (Virtual.isTrash(loc)) return "Trash";
+        if (Virtual.isSearch(loc)) return "Search: " + Virtual.query(loc);
         if (!loc.path.equals("/")) {
             Volume v = LocalFs.ID.equals(loc.fs) ? volumeOf(loc.path) : null;
             return v != null && v.path.equals(loc.path) ? v.name : PathUtil.name(loc.path);
@@ -96,16 +131,47 @@ public final class Places {
 
     /** Readable full location. */
     public String describe(Loc loc) {
-        if (LocalFs.ID.equals(loc.fs)) {
-            Volume v = volumeOf(loc.path);
-            return v == null ? loc.path : v.name + loc.path.substring(v.path.length());
+        StringBuilder b = new StringBuilder();
+        for (Crumb c : crumbs(loc)) {
+            if (b.length() > 0) b.append(" / ");
+            b.append(c.label);
         }
-        Settings.Share s = share(loc.fs);
-        return (s == null ? "Removed share" : s.label()) + (loc.path.equals("/") ? "" : loc.path);
+        return b.toString();
     }
 
-    /** True at the top of a volume or share, where "up" has nowhere to go. */
+    public static final class Crumb {
+        public final String label;
+        public final Loc loc;
+        Crumb(String label, Loc loc) {
+            this.label = label;
+            this.loc = loc;
+        }
+    }
+
+    /** The clickable path to a location, outermost first. */
+    public List<Crumb> crumbs(Loc loc) {
+        List<Crumb> out = new ArrayList<>();
+        if (Virtual.isSearch(loc)) {
+            out.addAll(crumbs(Virtual.base(loc)));
+            out.add(new Crumb("Search: " + Virtual.query(loc), loc));
+            return out;
+        }
+        for (Loc at = loc; ; at = parent(at)) {
+            out.add(0, new Crumb(title(at), at));
+            if (isRoot(at)) return out;
+        }
+    }
+
+    /** The folder one level up. */
+    public Loc parent(Loc loc) {
+        if (Virtual.isSearch(loc)) return Virtual.base(loc);
+        if (Trash.isTopItem(loc.path) && LocalFs.ID.equals(loc.fs)) return Virtual.trash();
+        return loc.parent();
+    }
+
+    /** True where "up" has nowhere to go. */
     public boolean isRoot(Loc loc) {
+        if (Virtual.isSearch(loc)) return false;
         if (loc.path.equals("/")) return true;
         if (!LocalFs.ID.equals(loc.fs)) return false;
         Volume v = volumeOf(loc.path);

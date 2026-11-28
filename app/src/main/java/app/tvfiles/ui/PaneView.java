@@ -1,24 +1,40 @@
 package app.tvfiles.ui;
 
+import android.content.Context;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import app.tvfiles.App;
+import app.tvfiles.Places;
+import app.tvfiles.R;
 import app.tvfiles.core.Entry;
 import app.tvfiles.core.FileSink;
+import app.tvfiles.core.Finder;
 import app.tvfiles.core.Format;
 import app.tvfiles.core.Fs;
 import app.tvfiles.core.Json;
 import app.tvfiles.core.Loc;
+import app.tvfiles.core.LocalFs;
 import app.tvfiles.core.PathUtil;
+import app.tvfiles.core.Progress;
 import app.tvfiles.core.Sorter;
 import app.tvfiles.core.Trash;
+import app.tvfiles.core.Virtual;
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,7 +42,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** One side of the screen: its tabs, toolbar, column headings and file view. */
+/** One side of the screen: its tabs, toolbar, folder path, column headings and file view. */
 final class PaneView extends LinearLayout {
     private static final ExecutorService LOADER = Executors.newCachedThreadPool();
 
@@ -37,71 +53,108 @@ final class PaneView extends LinearLayout {
 
     private final LinearLayout tabRow;
     private final HorizontalScrollView tabScroll;
-    private final TextView places;
-    private final TextView path;
-    private final TextView sort;
-    private final TextView viewMode;
-    private final LinearLayout header;
-    private final TextView[] headings = new TextView[4];
+    private final ImageView back, forward, up, newFolder, search, trash;
+    private ImageView lastToolbar;
+    private final LinearLayout crumbRow;
+    private final HorizontalScrollView crumbScroll;
+    private final TextView emptyTrash;
+    private final HeaderView header;
+    private final FrameLayout holder;
     private final TextView status;
     final FileView files;
+
+    private EditText editor;
+    private Entry editing;
+    private Loc editingFolder;
+    private String pendingRename;
+    private boolean isActive;
 
     PaneView(MainActivity host) {
         super(host);
         this.host = host;
         setOrientation(VERTICAL);
-        int pad = Ui.dp(host, 3);
-        setPadding(pad, pad, pad, pad);
+        int line = Math.max(1, Ui.dp(host, 1.5f));
+        setPadding(line, line, line, line);
+        setBackgroundColor(Ui.BG);
 
         tabScroll = new HorizontalScrollView(host);
         tabScroll.setHorizontalScrollBarEnabled(false);
+        tabScroll.setBackgroundColor(Ui.BG);
         tabRow = new LinearLayout(host);
+        tabRow.setGravity(Gravity.BOTTOM);
         tabScroll.addView(tabRow);
         addView(tabScroll);
 
+        HorizontalScrollView barScroll = new HorizontalScrollView(host);
+        barScroll.setHorizontalScrollBarEnabled(false);
+        barScroll.setBackgroundColor(Ui.BAR);
         LinearLayout bar = new LinearLayout(host);
-        bar.setPadding(0, pad, 0, pad);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        places = Ui.button(host, "Places", () -> host.actions().places(this));
-        bar.addView(places, Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-        bar.addView(Ui.button(host, "Up", this::up), Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-        path = Ui.text(host, "", 12, Ui.DIM);
-        path.setEllipsize(TextUtils.TruncateAt.START);
-        bar.addView(path, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
-        sort = Ui.button(host, "Sort", () -> host.actions().sortMenu(this));
-        viewMode = Ui.button(host, "View", () -> host.actions().viewMenu(this));
-        bar.addView(sort, Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-        bar.addView(viewMode, Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-        bar.addView(Ui.button(host, "Menu", () -> host.actions().menu(this, false)));
-        addView(bar);
+        bar.setPadding(line * 2, line * 2, line * 2, 0);
+        barScroll.addView(bar);
+        tool(bar, R.drawable.ic_home, "Home", () -> navigate(App.get().places().home(), null));
+        back = tool(bar, R.drawable.ic_back, "Back", this::back);
+        forward = tool(bar, R.drawable.ic_forward, "Forward", this::forward);
+        up = tool(bar, R.drawable.ic_up, "Up", this::up);
+        newFolder = tool(bar, R.drawable.ic_new_folder, "New folder", () -> host.actions().newFolder(this));
+        tool(bar, R.drawable.ic_zoom_out, "Smaller icons", () -> resize(-1));
+        tool(bar, R.drawable.ic_zoom_in, "Larger icons", () -> resize(1));
+        search = tool(bar, R.drawable.ic_search, "Search", () -> host.actions().search(this));
+        tool(bar, R.drawable.ic_sort, "Sort", () -> host.actions().sortMenu(this));
+        tool(bar, R.drawable.ic_grid, "View", () -> host.actions().viewMenu(this));
+        trash = tool(bar, R.drawable.ic_trash, "Trash", () -> navigate(Virtual.trash(), null));
+        tool(bar, R.drawable.ic_menu, "Menu", () -> host.actions().toolbarMenu(this));
+        addView(barScroll);
 
-        header = new LinearLayout(host);
-        Sorter.Key[] keys = {Sorter.Key.NAME, Sorter.Key.SIZE, Sorter.Key.TYPE, Sorter.Key.DATE};
-        int[] widths = {0, FileView.SIZE_DP, FileView.TYPE_DP, FileView.DATE_DP};
-        for (int i = 0; i < keys.length; i++) {
-            Sorter.Key key = keys[i];
-            headings[i] = Ui.button(host, "", () -> sortBy(key));
-            headings[i].setTextSize(11);
-            headings[i].setGravity(Gravity.START);
-            headings[i].setPadding(i == 0 ? Ui.dp(host, 6) : 0, pad, 0, pad);
-            header.addView(headings[i], new LayoutParams(Ui.dp(host, widths[i]), LayoutParams.WRAP_CONTENT,
-                    i == 0 ? 1 : 0));
-        }
+        LinearLayout pathLine = new LinearLayout(host);
+        pathLine.setBackgroundColor(Ui.BAR);
+        pathLine.setGravity(Gravity.CENTER_VERTICAL);
+        pathLine.setPadding(line * 2, 0, line * 2, line * 2);
+        crumbScroll = new HorizontalScrollView(host);
+        crumbScroll.setHorizontalScrollBarEnabled(false);
+        crumbRow = new LinearLayout(host);
+        crumbRow.setGravity(Gravity.CENTER_VERTICAL);
+        crumbScroll.addView(crumbRow);
+        pathLine.addView(crumbScroll, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        emptyTrash = Ui.button(host, "Empty trash", () -> host.actions().emptyTrash());
+        emptyTrash.setTextSize(11);
+        emptyTrash.setPadding(Ui.dp(host, 8), Ui.dp(host, 2), Ui.dp(host, 8), Ui.dp(host, 2));
+        pathLine.addView(emptyTrash);
+        addView(pathLine);
+
+        header = new HeaderView(host, this);
         addView(header);
 
+        holder = new FrameLayout(host);
         files = new FileView(host, this);
-        addView(files, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
+        holder.addView(files);
+        addView(holder, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
 
         status = Ui.text(host, "", 11, Ui.DIM);
         status.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        status.setPadding(pad * 2, pad, pad, 0);
+        status.setBackgroundColor(Ui.PANEL);
+        status.setPadding(Ui.dp(host, 6), Ui.dp(host, 2), Ui.dp(host, 6), Ui.dp(host, 2));
         addView(status);
+    }
+
+    private ImageView tool(LinearLayout bar, int icon, String label, Runnable action) {
+        ImageView[] button = new ImageView[1];
+        button[0] = Ui.icon(getContext(), icon, label, () -> {
+            lastToolbar = button[0];
+            action.run();
+        });
+        bar.addView(button[0], new LayoutParams(Ui.dp(getContext(), 31), Ui.dp(getContext(), 30)));
+        return button[0];
+    }
+
+    private static void dim(View v, boolean available) {
+        v.setAlpha(available ? 1f : 0.35f);
     }
 
     // ---- Tabs
 
     Tab tab() { return tabs.get(current); }
 
+    /** The storage of the folder shown, or null for gathered lists and removed shares. */
     Fs fs() { return App.get().places().fs(tab().loc.fs); }
 
     void restore(Map<String, Object> saved) {
@@ -123,24 +176,39 @@ final class PaneView extends LinearLayout {
         return Json.map("active", current, "tabs", list);
     }
 
-    void newTab() {
-        tabs.add(current + 1, tab().copy());
+    void newTab() { newTab(tab().loc); }
+
+    void newTab(Loc loc) {
+        endRename(true);
+        tabs.add(current + 1, tab().copy(loc));
         select(current + 1);
         files.requestFocus();
     }
 
     void select(int index) {
+        endRename(true);
         current = Math.max(0, Math.min(tabs.size() - 1, index));
         rebuild();
         reload();
     }
 
     void close(int index) {
-        if (tabs.size() <= 1) return;
-        tabs.remove(index);
+        if (tabs.size() <= 1 || index < 0 || index >= tabs.size()) return;
+        endRename(true);
+        Tab closing = tabs.remove(index);
+        if (closing.search != null) closing.search.cancel();
         if (current > index || current >= tabs.size()) current--;
         rebuild();
         reload();
+        files.requestFocus();
+    }
+
+    void closeOthers(int index) {
+        Tab keep = tabs.get(index);
+        for (Tab t : tabs) if (t != keep && t.search != null) t.search.cancel();
+        tabs.clear();
+        tabs.add(keep);
+        select(0);
         files.requestFocus();
     }
 
@@ -148,7 +216,7 @@ final class PaneView extends LinearLayout {
     int currentTab() { return current; }
     Loc tabLoc(int index) { return tabs.get(index).loc; }
 
-    /** The tab chip under a screen position, or -1. */
+    /** The tab under a screen position, or -1. */
     int tabAt(float rawX, float rawY) {
         if (!contains(tabScroll, rawX, rawY)) return -1;
         for (int i = 0; i < tabRow.getChildCount(); i++) {
@@ -157,6 +225,8 @@ final class PaneView extends LinearLayout {
         }
         return -1;
     }
+
+    boolean trashAt(float rawX, float rawY) { return contains(trash, rawX, rawY); }
 
     static boolean contains(View v, float rawX, float rawY) {
         int[] at = new int[2];
@@ -168,68 +238,131 @@ final class PaneView extends LinearLayout {
     void showDropTab(int index) {
         for (int i = 0; i < tabRow.getChildCount(); i++) {
             View child = tabRow.getChildAt(i);
-            if (child.getTag() instanceof Integer) child.setHovered((Integer) child.getTag() == index);
+            if (child.getTag() instanceof Integer) child.setSelected((Integer) child.getTag() == index);
         }
     }
 
+    void showDropTrash(boolean on) {
+        trash.setSelected(on);
+        if (on) trash.setColorFilter(Ui.DROP);
+        else trash.clearColorFilter();
+    }
+
+    /** A tab shape: rounded at the top, flat where it joins the folder below. */
+    private Drawable shape(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        float r = Ui.dp(getContext(), 8);
+        d.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
+        return d;
+    }
+
+    private Drawable tabBackground(boolean selected) {
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[] {android.R.attr.state_focused}, shape(Ui.FOCUS));
+        s.addState(new int[] {android.R.attr.state_selected}, shape(0xFF2E6B47));
+        if (selected) {
+            s.addState(new int[] {}, shape(Ui.BAR));
+        } else {
+            s.addState(new int[] {android.R.attr.state_hovered}, shape(Ui.HOVER));
+            s.addState(new int[] {}, shape(Ui.TAB));
+        }
+        return s;
+    }
+
     private void rebuildTabs() {
+        Context c = getContext();
         int focused = -1;
         for (int i = 0; i < tabRow.getChildCount(); i++) if (tabRow.getChildAt(i).isFocused()) focused = i;
         tabRow.removeAllViews();
         for (int i = 0; i < tabs.size(); i++) {
             int index = i;
-            TextView chip = Ui.button(host, App.get().places().title(tabs.get(i).loc), () -> {
-                if (index == current) host.actions().tabMenu(this, index);
-                else select(index);
-            });
-            chip.setMaxWidth(Ui.dp(host, 150));
-            chip.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            boolean selected = i == current;
+            LinearLayout chip = new LinearLayout(c);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setPadding(Ui.dp(c, 8), Ui.dp(c, 4), Ui.dp(c, 4), Ui.dp(c, 4));
+            chip.setBackground(tabBackground(selected));
             chip.setTag(index);
-            if (i == current) {
-                chip.setBackground(Ui.states(host, 0xFF35518A));
+            ImageView folder = new ImageView(c);
+            folder.setImageResource(Virtual.isTrash(tabs.get(i).loc) ? R.drawable.ic_trash
+                    : Virtual.isSearch(tabs.get(i).loc) ? R.drawable.ic_search : R.drawable.ic_folder);
+            folder.setColorFilter(selected ? 0xFFE9B850 : Ui.DIM);
+            chip.addView(folder, new LayoutParams(Ui.dp(c, 14), Ui.dp(c, 14)));
+            TextView name = Ui.text(c, App.get().places().title(tabs.get(i).loc), 12,
+                    selected ? Ui.TEXT : Ui.DIM);
+            name.setMaxWidth(Ui.dp(c, 110));
+            name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            name.setPadding(Ui.dp(c, 5), 0, Ui.dp(c, 4), 0);
+            chip.addView(name);
+            if (tabs.size() > 1) {
+                // Reached with the mouse; a remote closes tabs from the menu shown by holding OK.
+                ImageView close = Ui.icon(c, R.drawable.ic_close, "Close tab", () -> close(index));
+                close.setFocusable(false);
+                close.setPadding(Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3));
+                chip.addView(close, new LayoutParams(Ui.dp(c, 18), Ui.dp(c, 18)));
             }
-            chip.setOnLongClickListener(v -> {
-                host.actions().tabMenu(this, index);
-                return true;
-            });
-            chip.setOnGenericMotionListener((v, e) -> {
-                if (e.getActionMasked() != MotionEvent.ACTION_BUTTON_PRESS) return false;
-                if (e.getActionButton() == MotionEvent.BUTTON_TERTIARY) {
-                    main.post(() -> close(index));
-                    return true;
-                }
-                if (e.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
-                    host.actions().tabMenu(this, index);
-                    return true;
-                }
-                return false;
-            });
-            tabRow.addView(chip, Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-            if (i == current && tabs.size() > 1) {
-                tabRow.addView(Ui.button(host, "✕", () -> close(index)),
-                        Ui.spaced(host, LayoutParams.WRAP_CONTENT));
-            }
+            Ui.holdable(chip, () -> {
+                if (index != current) select(index);
+            }, () -> host.actions().tabMenu(this, index), () -> close(index));
+            LayoutParams p = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            p.setMarginEnd(Ui.dp(c, 2));
+            p.topMargin = selected ? 0 : Ui.dp(c, 3);
+            tabRow.addView(chip, p);
         }
-        tabRow.addView(Ui.button(host, "+", this::newTab));
+        ImageView add = Ui.icon(c, R.drawable.ic_add, "New tab", () -> newTab());
+        tabRow.addView(add, new LayoutParams(Ui.dp(c, 26), Ui.dp(c, 24)));
         if (focused >= 0) {
             View again = tabRow.getChildAt(Math.min(focused, tabRow.getChildCount() - 1));
             main.post(again::requestFocus);
         }
+        main.post(() -> {
+            View chip = tabRow.getChildAt(current);
+            if (chip == null) return;
+            if (chip.getLeft() < tabScroll.getScrollX()) tabScroll.scrollTo(chip.getLeft(), 0);
+            else if (chip.getRight() > tabScroll.getScrollX() + tabScroll.getWidth()) {
+                tabScroll.scrollTo(chip.getRight() - tabScroll.getWidth(), 0);
+            }
+        });
+    }
+
+    private void rebuildCrumbs() {
+        Context c = getContext();
+        boolean hadFocus = crumbRow.hasFocus();
+        crumbRow.removeAllViews();
+        List<Places.Crumb> crumbs = App.get().places().crumbs(tab().loc);
+        for (int i = 0; i < crumbs.size(); i++) {
+            Places.Crumb crumb = crumbs.get(i);
+            boolean last = i == crumbs.size() - 1;
+            String child = last ? null : PathUtil.name(crumbs.get(i + 1).loc.path);
+            if (i > 0) crumbRow.addView(Ui.text(c, "›", 12, Ui.DIM));
+            TextView segment = Ui.button(c, crumb.label, () -> {
+                navigate(crumb.loc, child);
+                files.requestFocus();
+            });
+            segment.setBackground(Ui.states(c, 0));
+            segment.setTextSize(12);
+            segment.setTextColor(last ? Ui.TEXT : Ui.DIM);
+            segment.setPadding(Ui.dp(c, 5), Ui.dp(c, 2), Ui.dp(c, 5), Ui.dp(c, 2));
+            crumbRow.addView(segment);
+        }
+        if (hadFocus) files.requestFocus();
+        crumbScroll.post(() -> crumbScroll.scrollTo(crumbRow.getWidth(), 0));
     }
 
     /** Refreshes everything that depends on the current tab. */
     private void rebuild() {
         rebuildTabs();
+        rebuildCrumbs();
         Tab t = tab();
-        path.setText(App.get().places().describe(t.loc));
-        sort.setText("Sort: " + label(t.sort) + (t.ascending ? " ↑" : " ↓"));
-        viewMode.setText(t.grid ? "Icons" : "Details");
         header.setVisibility(t.grid ? GONE : VISIBLE);
-        Sorter.Key[] keys = {Sorter.Key.NAME, Sorter.Key.SIZE, Sorter.Key.TYPE, Sorter.Key.DATE};
-        for (int i = 0; i < keys.length; i++) {
-            headings[i].setText(label(keys[i]) + (keys[i] == t.sort ? t.ascending ? " ↑" : " ↓" : ""));
-        }
-        files.refresh(true);
+        header.invalidate();
+        emptyTrash.setVisibility(Virtual.isTrash(t.loc) ? VISIBLE : GONE);
+        dim(back, t.history.canGoBack());
+        dim(forward, t.history.canGoForward());
+        dim(up, canGoUp());
+        dim(newFolder, !Virtual.isVirtual(t.loc));
+        dim(search, !Virtual.isTrash(t.loc));
+        files.refresh(false);
         updateStatus();
     }
 
@@ -244,22 +377,26 @@ final class PaneView extends LinearLayout {
 
     // ---- Display settings
 
-    void sortBy(Sorter.Key key) {
+    void sort(Sorter.Key key, boolean ascending) {
         Tab t = tab();
-        if (t.sort == key) t.ascending = !t.ascending;
-        else {
-            t.sort = key;
-            t.ascending = true;
-        }
+        t.sort = key;
+        t.ascending = ascending;
         List<Entry> items = new ArrayList<>(t.selection.items());
         items.sort(Sorter.comparator(t.sort, t.ascending));
         t.selection.setItems(items);
         rebuild();
+        files.refresh(true);
     }
 
-    void toggleView() {
-        tab().grid = !tab().grid;
+    void sortBy(Sorter.Key key) {
+        Tab t = tab();
+        sort(key, t.sort != key || !t.ascending);
+    }
+
+    void setGrid(boolean grid) {
+        tab().grid = grid;
         rebuild();
+        files.refresh(true);
     }
 
     void resize(int steps) {
@@ -271,59 +408,170 @@ final class PaneView extends LinearLayout {
 
     void navigate(Loc loc, String focus) {
         Tab t = tab();
+        if (!loc.equals(t.loc)) t.history.visit(t.loc);
+        show(loc, focus);
+    }
+
+    private void show(Loc loc, String focus) {
+        endRename(true);
+        Tab t = tab();
         Entry at = t.selection.cursorEntry();
         if (at != null) t.remembered.put(t.loc, at.name);
         t.loc = loc;
         t.selection.clear();
         t.selection.setItems(new ArrayList<>());
         t.scroll = 0;
+        t.note = "";
         rebuild();
         load(t, focus != null ? focus : t.remembered.get(loc));
+    }
+
+    void back() {
+        Loc to = tab().history.back(tab().loc);
+        if (to != null) show(to, null);
+    }
+
+    void forward() {
+        Loc to = tab().history.forward(tab().loc);
+        if (to != null) show(to, null);
     }
 
     boolean canGoUp() { return !App.get().places().isRoot(tab().loc); }
 
     void up() {
         Loc loc = tab().loc;
-        if (canGoUp()) navigate(loc.parent(), PathUtil.name(loc.path));
+        if (!canGoUp()) return;
+        Loc parent = App.get().places().parent(loc);
+        String focus = Virtual.isVirtual(loc) ? null
+                : Virtual.isTrash(parent) ? loc.toString() : PathUtil.name(loc.path);
+        navigate(parent, focus);
     }
 
     void reload() { load(tab(), null); }
 
+    void reload(String focus) { load(tab(), focus); }
+
     private void load(Tab t, String focus) {
         int generation = ++t.generation;
+        if (t.search != null) t.search.cancel();
+        t.search = null;
         Loc loc = t.loc;
-        Fs fs = App.get().places().fs(loc.fs);
         boolean hidden = App.get().settings().showHidden();
         t.loading = true;
         t.error = null;
         files.invalidate();
+        if (Virtual.isSearch(loc)) {
+            search(t, generation, hidden, focus);
+            return;
+        }
+        Places places = App.get().places();
         LOADER.execute(() -> {
             List<Entry> items = new ArrayList<>();
             String error = null;
             try {
-                if (fs == null) throw new IOException("This network share was removed. Choose Places.");
-                for (Entry e : fs.list(loc.path)) {
-                    if (e.name.equals(Trash.DIR) || FileSink.isTempName(e.name)) continue;
-                    if (hidden || !e.name.startsWith(".")) items.add(e);
+                if (Virtual.isTrash(loc)) {
+                    trashContents(places, items);
+                } else {
+                    Fs fs = places.fs(loc.fs);
+                    if (fs == null) throw new IOException("This network share was removed. Choose another place.");
+                    for (Entry e : fs.list(loc.path)) {
+                        if (e.name.equals(Trash.DIR) || FileSink.isTempName(e.name)) continue;
+                        if (hidden || !e.name.startsWith(".")) items.add(e);
+                    }
                 }
             } catch (IOException | RuntimeException | LinkageError e) {
                 error = e.getMessage() == null ? "Can't open this folder" : e.getMessage();
             }
             String problem = error;
+            main.post(() -> loaded(t, generation, items, problem, focus));
+        });
+    }
+
+    private static void trashContents(Places places, List<Entry> out) {
+        for (Places.Volume v : places.volumes()) {
+            for (Trash.Item item : Trash.list(v.path)) {
+                File file = item.file;
+                boolean dir = file.isDirectory();
+                out.add(Entry.gathered(new Loc(LocalFs.ID, file.getPath()), file.getName(),
+                        PathUtil.parent(item.originalPath), dir, dir ? 0 : file.length(), item.deletedAt, false));
+            }
+        }
+    }
+
+    /** Searches in the background, showing matches as they arrive the first time. */
+    private void search(Tab t, int generation, boolean hidden, String focus) {
+        Loc base = Virtual.base(t.loc);
+        String query = Virtual.query(t.loc);
+        Progress progress = new Progress();
+        t.search = progress;
+        boolean live = t.selection.items().isEmpty();
+        if (live) t.note = "Searching…";
+        LOADER.execute(() -> {
+            List<Entry> all = new ArrayList<>();
+            String error = null;
+            String note = "";
+            long[] shown = new long[1];
+            try {
+                Fs fs = App.get().places().fs(base.fs);
+                if (fs == null) throw new IOException("This network share was removed.");
+                Finder.Result r = Finder.run(fs, base, query, hidden, progress, batch -> {
+                    all.addAll(batch);
+                    long now = SystemClock.uptimeMillis();
+                    if (!live || now - shown[0] < 400) return;
+                    shown[0] = now;
+                    List<Entry> so = new ArrayList<>(all);
+                    main.post(() -> {
+                        if (generation != t.generation || !t.loading) return;
+                        so.sort(Sorter.comparator(t.sort, t.ascending));
+                        t.selection.setItems(so);
+                        t.note = "Searching… " + so.size() + " found";
+                        if (tabs.contains(t) && tab() == t) {
+                            files.refresh(false);
+                            updateStatus();
+                        }
+                    });
+                });
+                note = r.found + " found" + (r.truncated ? " (stopped at the first " + Finder.LIMIT + ")" : "")
+                        + (r.unreadable > 0 ? ", " + r.unreadable + " folder(s) couldn't be read" : "");
+            } catch (Progress.Cancelled e) {
+                return;
+            } catch (IOException | RuntimeException | LinkageError e) {
+                error = e.getMessage() == null ? "Can't search here" : e.getMessage();
+            }
+            String problem = error;
+            String summary = note;
             main.post(() -> {
-                if (generation != t.generation) return;
-                t.loading = false;
-                t.error = problem;
-                items.sort(Sorter.comparator(t.sort, t.ascending));
-                t.selection.setItems(items);
-                if (focus != null) t.selection.focus(focus);
-                if (tabs.contains(t) && tab() == t) {
-                    files.refresh(true);
-                    updateStatus();
-                }
+                if (generation == t.generation) t.note = summary;
+                loaded(t, generation, all, problem, focus);
             });
         });
+    }
+
+    private void loaded(Tab t, int generation, List<Entry> items, String problem, String focus) {
+        if (generation != t.generation) return;
+        t.loading = false;
+        t.error = problem;
+        items.sort(Sorter.comparator(t.sort, t.ascending));
+        t.selection.setItems(items);
+        if (focus != null) t.selection.focus(focus);
+        if (!tabs.contains(t) || tab() != t) return;
+        files.refresh(focus != null);
+        updateStatus();
+        if (pendingRename != null) {
+            int i = t.selection.indexOf(pendingRename);
+            pendingRename = null;
+            if (i >= 0) {
+                t.selection.context(i);
+                Entry e = t.selection.items().get(i);
+                files.post(() -> startRename(e));
+            }
+        }
+    }
+
+    /** Reloads and then starts renaming the named item, for a newly made folder. */
+    void reloadAndRename(String name) {
+        pendingRename = name;
+        load(tab(), name);
     }
 
     void updateStatus() {
@@ -334,18 +582,97 @@ final class PaneView extends LinearLayout {
             if (t.selection.isSelected(i)) bytes += t.selection.items().get(i).size;
         }
         Entry at = t.selection.cursorEntry();
-        String text = selected > 1 || t.selection.marking()
-                ? selected + " selected, " + Format.size(bytes) + (t.selection.marking() ? " (Back to clear)" : "")
-                : at == null ? "" : t.selection.items().size() + " items  •  " + at.name
-                        + (at.dir ? "" : "  " + Format.size(at.size));
+        int count = t.selection.items().size();
+        String text;
+        if (selected > 1 || t.selection.marking()) {
+            text = selected + " selected, " + Format.size(bytes) + (t.selection.marking() ? "  (Back clears)" : "");
+        } else if (!t.note.isEmpty()) {
+            text = t.note;
+        } else {
+            text = count + (count == 1 ? " item" : " items") + (at == null ? "" : "  •  " + at.title()
+                    + (at.dir ? "" : "  " + Format.size(at.size)));
+        }
         status.setText(text);
+        header.invalidate();
+    }
+
+    // ---- Renaming in place
+
+    boolean renaming() { return editor != null; }
+
+    void startRename(Entry entry) {
+        endRename(false);
+        int index = tab().selection.indexOf(entry.name);
+        if (index < 0) return;
+        files.reveal(index);
+        Context c = getContext();
+        EditText field = Ui.field(c, "", entry.title());
+        field.setTextSize(12);
+        field.setTextColor(Ui.TEXT);
+        GradientDrawable box = Ui.round(c, 0xFF0B0D10);
+        box.setStroke(Ui.dp(c, 1), Ui.ACCENT);
+        field.setBackground(box);
+        field.setPadding(Ui.dp(c, 4), Ui.dp(c, 2), Ui.dp(c, 4), Ui.dp(c, 2));
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setGravity(tab().grid ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
+        editor = field;
+        editing = entry;
+        editingFolder = tab().loc;
+        holder.addView(field, new FrameLayout.LayoutParams(1, 1));
+        placeEditor();
+        field.setOnEditorActionListener((v, id, event) -> {
+            if (event == null || event.getAction() == android.view.KeyEvent.ACTION_DOWN) endRename(true);
+            return true;
+        });
+        // Clicking elsewhere keeps the new name, as on a computer.
+        field.setOnFocusChangeListener((v, has) -> {
+            if (!has) main.post(() -> {
+                if (editor == v) endRename(true);
+            });
+        });
+        field.requestFocus();
+        int dot = entry.title().lastIndexOf('.');
+        field.setSelection(0, !entry.dir && dot > 0 ? dot : entry.title().length());
+        c.getSystemService(InputMethodManager.class).showSoftInput(field, 0);
+    }
+
+    /** Keeps the name box over its item; gives up if the item has gone. */
+    void placeEditor() {
+        if (editor == null) return;
+        int index = tab().selection.indexOf(editing.name);
+        if (index < 0) {
+            endRename(false);
+            return;
+        }
+        android.graphics.Rect r = files.nameRect(index);
+        FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) editor.getLayoutParams();
+        p.width = Math.max(Ui.dp(getContext(), 60), r.width());
+        p.height = r.height();
+        p.leftMargin = r.left;
+        p.topMargin = r.top;
+        editor.setLayoutParams(p);
+    }
+
+    void endRename(boolean commit) {
+        EditText field = editor;
+        if (field == null) return;
+        editor = null;
+        String name = field.getText().toString().trim();
+        getContext().getSystemService(InputMethodManager.class)
+                .hideSoftInputFromWindow(field.getWindowToken(), 0);
+        if (field.isFocused()) files.requestFocus();
+        holder.removeView(field);
+        if (commit) host.actions().renameTo(this, editingFolder, editing, name);
     }
 
     // ---- Focus
 
-    void focusToolbar() { places.requestFocus(); }
+    void focusToolbar() { (lastToolbar != null ? lastToolbar : up).requestFocus(); }
 
     void setActive(boolean active) {
-        setBackgroundColor(active ? 0xFF1F3A66 : Ui.BG);
+        isActive = active;
+        setBackgroundColor(active ? 0xFF3C6BC0 : Ui.BG);
     }
+
+    boolean isActive() { return isActive; }
 }

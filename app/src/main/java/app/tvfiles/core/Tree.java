@@ -19,6 +19,22 @@ public final class Tree {
         fs.delete(path);
     }
 
+    /** Adds up an item and its contents into {files, folders, bytes}. */
+    public static void count(Fs fs, String path, Entry e, Progress progress, long[] totals)
+            throws IOException {
+        progress.check();
+        if (!e.dir) {
+            totals[0]++;
+            totals[2] += e.size;
+            return;
+        }
+        totals[1]++;
+        if (e.link) return;
+        for (Entry child : fs.list(path)) {
+            count(fs, PathUtil.join(path, child.name), child, progress, totals);
+        }
+    }
+
     public static long size(Fs fs, String path, Progress progress) throws IOException {
         progress.check();
         Entry e = fs.stat(path);

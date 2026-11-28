@@ -149,11 +149,13 @@ public class FeatureTest {
         File root = tmp.newFolder(), out = tmp.newFolder();
         write(root, "x", "1");
         Trash.Item item = Trash.move(new File(root, "x").getPath(), root.getPath());
-        Trash.forget(item);
+        assertTrue(Trash.isTopItem(item.file.getPath()));
+        assertFalse(Trash.isTopItem(item.originalPath));
+        Trash.forgetMoved(item.file.getPath());
         assertTrue("kept while the file is there", item.holder.exists());
         new Transfer(fs, fs, true, always(Conflicts.Choice.SKIP), new Progress())
                 .run(Collections.singletonList(item.file.getPath()), out.getPath());
-        Trash.forget(item);
+        Trash.forgetMoved(item.file.getPath());
         assertFalse(item.holder.exists());
     }
 

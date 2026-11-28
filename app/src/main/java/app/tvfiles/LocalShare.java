@@ -1,14 +1,26 @@
 package app.tvfiles;
 
+import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.net.wifi.WifiManager;
 import android.text.InputType;
 import android.util.Log;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import app.tvfiles.core.Entry;
 import app.tvfiles.core.FileSink;
 import app.tvfiles.core.Format;
 import app.tvfiles.core.Fs;
+import app.tvfiles.core.Json;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Progress;
@@ -18,23 +30,31 @@ import app.tvfiles.localsend.Discovery;
 import app.tvfiles.localsend.Identity;
 import app.tvfiles.localsend.Item;
 import app.tvfiles.localsend.Server;
+import app.tvfiles.localsend.Transfers;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.SSLContext;
 
-/** Connects the LocalSend protocol to the app: receiving, discovery and sending. */
+/** Connects the LocalSend protocol to the app: receiving, discovery, sending and history. */
 public final class LocalShare implements Server.Host {
+    private static final int MAX_MESSAGE = 100_000;
+
     private final App app;
     private final ExecutorService control = Executors.newSingleThreadExecutor();
     private final Map<String, Device> peers = new ConcurrentHashMap<>();
+    private final Transfers transfers = new Transfers();
     private volatile Identity identity;
     private volatile Client client;
     private Server server;
@@ -42,20 +62,93 @@ public final class LocalShare implements Server.Host {
     private WifiManager.MulticastLock multicast;
     private volatile String problem;
     private volatile Loc currentFolder;
-    private volatile Prompts.Question<Loc> pending;
+    private volatile Prompts.Question<Choice> pending;
 
-    LocalShare(App app) { this.app = app; }
+    /** What the person accepted from an incoming offer. */
+    private static final class Choice {
+        final Set<String> ids;
+        final Loc folder;
+        Choice(Set<String> ids, Loc folder) {
+            this.ids = ids;
+            this.folder = folder;
+        }
+    }
+
+    LocalShare(App app) {
+        this.app = app;
+        transfers.load(app.settings().history());
+    }
 
     /** The folder on screen, offered as a destination for incoming files. */
     public void setCurrentFolder(Loc loc) { currentFolder = loc; }
 
     public String problem() { return problem; }
+    public Transfers transfers() { return transfers; }
+
+    public void clearHistory() {
+        transfers.clearFinished();
+        saveHistory();
+    }
+
+    private void saveHistory() { app.settings().setHistory(transfers.save()); }
 
     public List<Device> peers() {
         List<Device> out = new ArrayList<>(peers.values());
         out.sort((a, b) -> a.alias.compareToIgnoreCase(b.alias));
         return out;
     }
+
+    // ---- Favorites
+
+    public synchronized List<Device> favorites() {
+        List<Device> out = new ArrayList<>();
+        try {
+            Object saved = Json.parse(app.settings().favorites());
+            for (Object o : (List<?>) saved) {
+                Map<String, Object> m = Json.object(o);
+                out.add(Device.from(m, Json.string(m, "ip", ""), Device.PORT, "https"));
+            }
+        } catch (IllegalArgumentException | ClassCastException ignored) {
+            // Unreadable favorites are treated as none.
+        }
+        return out;
+    }
+
+    public synchronized boolean isFavorite(String fingerprint) {
+        for (Device d : favorites()) if (d.fingerprint.equals(fingerprint)) return true;
+        return false;
+    }
+
+    public synchronized void setFavorite(Device device, boolean favorite) {
+        List<Object> out = new ArrayList<>();
+        List<Device> all = favorites();
+        all.removeIf(d -> d.fingerprint.equals(device.fingerprint));
+        if (favorite && !device.fingerprint.isEmpty()) all.add(device);
+        for (Device d : all) {
+            Map<String, Object> m = d.toMap();
+            m.put("deviceType", d.type);
+            m.put("ip", d.ip);
+            out.add(m);
+        }
+        app.settings().setFavorites(Json.write(out));
+        transfers.changed();
+    }
+
+    /**
+     * A sender merely claims to be a favorite. It counts only if the computer at its address
+     * proves it holds that favorite's certificate. Blocks.
+     */
+    private boolean provenFavorite(Device sender) {
+        if (client == null || !sender.https() || !isFavorite(sender.fingerprint)) return false;
+        try {
+            client.register(sender, self());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    // ---- Listening
 
     /** Starts or stops listening to match whether the app is visible or set to run in background. */
     public void update() { control.execute(this::apply); }
@@ -123,55 +216,150 @@ public final class LocalShare implements Server.Host {
         if (!peer.fingerprint.isEmpty()) peers.put(peer.fingerprint, peer);
     }
 
+    // ---- Receiving
+
+    /** Without anyone watching, only PIN holders and proven favorites are let in. */
+    private boolean unattendedAllowed(boolean favorite) {
+        return !app.settings().pin().isEmpty() || favorite;
+    }
+
     @Override public Server.Approval approve(Device sender, Map<String, Item> files) throws Exception {
-        long total = 0;
-        for (Item f : files.values()) total += f.size;
-        Loc fallbackFolder = app.settings().receiveFolder();
-        Loc destination;
-        if (app.visible()) {
-            StringBuilder names = new StringBuilder();
-            int shown = 0;
-            for (Item f : files.values()) {
-                if (shown++ == 5) {
-                    names.append("\n…");
-                    break;
-                }
-                names.append('\n').append(f.name);
-            }
-            String message = sender.alias + " (" + sender.ip + ") wants to send " + files.size()
-                    + " file(s), " + Format.size(total) + ":" + names;
+        Settings.QuickSave quick = app.settings().quickSave();
+        boolean favorite = quick != Settings.QuickSave.OFF && provenFavorite(sender);
+        boolean automatic = favorite || quick == Settings.QuickSave.EVERYONE;
+        Loc fallback = app.settings().receiveFolder();
+        Choice choice;
+        if (app.visible() && !automatic) {
             Loc here = currentFolder;
-            List<Loc> choices = new ArrayList<>();
-            List<String> labels = new ArrayList<>();
-            choices.add(fallbackFolder);
-            labels.add("Save to " + app.places().describe(fallbackFolder));
-            if (here != null && !here.equals(fallbackFolder)) {
-                choices.add(here);
-                labels.add("Save here: " + app.places().describe(here));
-            }
-            labels.add("Decline");
-            pending = Prompts.post((activity, answer) -> new AlertDialog.Builder(activity)
-                    .setCustomTitle(Prompts.heading(activity, message))
-                    .setItems(labels.toArray(new String[0]),
-                            (d, i) -> answer.accept(i < choices.size() ? choices.get(i) : null)), null);
-            destination = pending.await(60_000, null);
+            pending = Prompts.post((activity, answer) -> offerDialog(activity, sender, files, fallback,
+                    here, answer), null);
+            choice = pending.await(120_000, null);
             pending = null;
+        } else if (app.visible() || unattendedAllowed(favorite)) {
+            choice = new Choice(files.keySet(), fallback);
         } else {
-            // Nobody can answer, so only senders who know the PIN are accepted.
-            destination = app.settings().pin().isEmpty() ? null : fallbackFolder;
+            choice = null;
         }
-        if (destination == null) return null;
-        Fs fs = app.places().fs(destination.fs);
+        if (choice == null || choice.ids.isEmpty()) return null;
+        Fs fs = app.places().fs(choice.folder.fs);
         if (fs == null) throw new IOException("The receive folder is no longer available");
-        makeFolders(fs, destination.path);
-        long free = fs.freeSpace(destination.path);
+        makeFolders(fs, choice.folder.path);
+        long total = 0;
+        for (Item f : files.values()) if (choice.ids.contains(f.id)) total += f.size;
+        long free = fs.freeSpace(choice.folder.path);
         if (free >= 0 && total > free) throw new IOException("Not enough free space");
-        return new Incoming(fs, destination.path, app.jobs().external("Receiving from " + sender.alias),
-                files.size());
+
+        Transfers.Record record = transfers.add(false, sender.alias, sender.fingerprint, sender.ip,
+                System.currentTimeMillis());
+        record.folder = choice.folder.toString();
+        Map<String, Transfers.File> rows = new HashMap<>();
+        for (Item f : files.values()) {
+            if (!choice.ids.contains(f.id)) continue;
+            Transfers.File row = new Transfers.File(f.name, f.size, null);
+            rows.put(f.id, row);
+            record.files.add(row);
+        }
+        record.state = Transfers.State.ACTIVE;
+        Jobs.Job job = app.jobs().external("Receiving from " + sender.alias);
+        record.cancel = job::cancel;
+        transfers.changed();
+        return new Incoming(fs, choice.folder.path, job, record, rows);
+    }
+
+    private static AlertDialog.Builder offerDialog(Activity activity, Device sender,
+            Map<String, Item> files, Loc fallback, Loc here,
+            java.util.function.Consumer<Choice> answer) {
+        List<Item> list = new ArrayList<>(files.values());
+        long total = 0;
+        List<String> labels = new ArrayList<>();
+        for (Item f : list) {
+            total += f.size;
+            labels.add(f.name + "   (" + Format.size(f.size) + ")");
+        }
+        float density = activity.getResources().getDisplayMetrics().density;
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding((int) (16 * density), 0, (int) (16 * density), 0);
+
+        ListView view = new ListView(activity);
+        view.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
+        view.setAdapter(new ArrayAdapter<>(activity,
+                android.R.layout.simple_list_item_multiple_choice, labels));
+        for (int i = 0; i < list.size(); i++) view.setItemChecked(i, true);
+        box.addView(view, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+        RadioGroup where = new RadioGroup(activity);
+        RadioButton usual = new RadioButton(activity);
+        usual.setText("Save to " + App.get().places().describe(fallback));
+        usual.setId(1);
+        where.addView(usual);
+        boolean offerHere = here != null && !here.equals(fallback)
+                && !app.tvfiles.core.Virtual.isVirtual(here);
+        if (offerHere) {
+            RadioButton current = new RadioButton(activity);
+            current.setText("Save here: " + App.get().places().describe(here));
+            current.setId(2);
+            where.addView(current);
+        }
+        where.check(1);
+        box.addView(where);
+
+        return new AlertDialog.Builder(activity)
+                .setCustomTitle(Prompts.heading(activity, sender.alias + " (" + sender.ip + ") wants to send "
+                        + list.size() + " file(s), " + Format.size(total)
+                        + "\nUntick anything you don't want."))
+                .setView(box)
+                .setPositiveButton("Accept", (d, w) -> {
+                    Set<String> ids = new HashSet<>();
+                    for (int i = 0; i < list.size(); i++) {
+                        if (view.isItemChecked(i)) ids.add(list.get(i).id);
+                    }
+                    answer.accept(new Choice(ids, where.getCheckedRadioButtonId() == 2 ? here : fallback));
+                })
+                .setNegativeButton("Decline", (d, w) -> answer.accept(null));
+    }
+
+    @Override public boolean message(Device sender, String text) {
+        if (text.length() > MAX_MESSAGE) return false;
+        if (!app.visible() && !unattendedAllowed(false) && !provenFavorite(sender)) return false;
+        Transfers.Record record = transfers.add(false, sender.alias, sender.fingerprint, sender.ip,
+                System.currentTimeMillis());
+        record.message = text;
+        record.finish(Transfers.State.DONE, null);
+        transfers.changed();
+        saveHistory();
+        Prompts.<Boolean>post((activity, answer) -> messageDialog(activity, sender.alias, text, answer),
+                false);
+        return true;
+    }
+
+    private static AlertDialog.Builder messageDialog(Activity activity, String from, String text,
+            java.util.function.Consumer<Boolean> answer) {
+        TextView body = new TextView(activity);
+        body.setText(text);
+        body.setTextSize(16);
+        body.setTextIsSelectable(true);
+        int pad = Math.round(20 * activity.getResources().getDisplayMetrics().density);
+        body.setPadding(pad, 0, pad, 0);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(body);
+        return new AlertDialog.Builder(activity)
+                .setTitle("Message from " + from)
+                .setView(scroll)
+                .setPositiveButton("Close", (d, w) -> answer.accept(true))
+                .setNeutralButton("Copy text", (d, w) -> {
+                    copyText(activity, text);
+                    answer.accept(true);
+                });
+    }
+
+    public static void copyText(Context context, String text) {
+        context.getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText("LocalSend", text));
     }
 
     @Override public void withdrawn() {
-        Prompts.Question<Loc> q = pending;
+        Prompts.Question<Choice> q = pending;
         if (q != null) q.withdraw();
     }
 
@@ -186,18 +374,25 @@ public final class LocalShare implements Server.Host {
         private final Fs fs;
         private final String root;
         private final Jobs.Job job;
-        private final int expected;
+        private final Transfers.Record record;
+        private final Map<String, Transfers.File> rows;
 
-        Incoming(Fs fs, String root, Jobs.Job job, int expected) {
+        Incoming(Fs fs, String root, Jobs.Job job, Transfers.Record record,
+                Map<String, Transfers.File> rows) {
             this.fs = fs;
             this.root = root;
             this.job = job;
-            this.expected = expected;
+            this.record = record;
+            this.rows = rows;
         }
+
+        @Override public boolean wants(Item file) { return rows.containsKey(file.id); }
 
         @Override public Progress progress() { return job; }
 
         @Override public Server.Output open(Item file) throws IOException {
+            Transfers.File row = rows.get(file.id);
+            if (row == null) throw new IOException("That file was not accepted");
             List<String> parts = PathUtil.safeSegments(file.name);
             if (parts == null) throw new IOException("Unsafe file name");
             String dir = root;
@@ -210,9 +405,12 @@ public final class LocalShare implements Server.Host {
             String folder = dir;
             String name = parts.get(parts.size() - 1);
             FileSink sink = new FileSink(fs, folder);
+            row.state = Transfers.State.ACTIVE;
             return new Server.Output() {
                 @Override public void write(byte[] b, int off, int len) throws IOException {
                     sink.write(b, off, len);
+                    row.done += len;
+                    record.rate.sample(System.currentTimeMillis(), record.done());
                 }
                 @Override public void commit() throws IOException {
                     synchronized (Incoming.this) {
@@ -226,17 +424,27 @@ public final class LocalShare implements Server.Host {
                         });
                         sink.commit(free, false, file.modified);
                     }
+                    row.state = Transfers.State.DONE;
                 }
-                @Override public void abort() { sink.abort(); }
+                @Override public void abort() {
+                    sink.abort();
+                    row.state = Transfers.State.FAILED;
+                }
             };
         }
 
         @Override public void finished(int received, String problem) {
-            job.finish("Received " + received + " of " + expected + " file(s)"
+            record.finish(received == rows.size() ? Transfers.State.DONE
+                    : job.isCancelled() ? Transfers.State.CANCELLED : Transfers.State.FAILED, problem);
+            transfers.changed();
+            saveHistory();
+            job.finish("Received " + received + " of " + rows.size() + " file(s)"
                     + (problem == null ? "" : ". " + problem));
             update();
         }
     }
+
+    // ---- Sending
 
     /** Looks up a typed address, "host" or "host:port". Blocks. */
     public Device find(String address) throws IOException {
@@ -252,48 +460,187 @@ public final class LocalShare implements Server.Host {
             }
             host = host.substring(0, colon);
         }
-        return client.find(host, port, self());
+        Device found = client.find(host, port, self());
+        seen(found);
+        return found;
     }
 
+    /** Sends files and folders, all from one storage. */
     public void send(Device peer, Fs fs, List<String> paths) {
-        app.jobs().runNetwork("Sending to " + peer.alias, job -> {
-            if (client == null) throw new IOException("LocalSend is not ready");
+        start(peer, fs, job -> {
             Map<Item, String> files = new LinkedHashMap<>();
             for (String path : paths) collect(fs, path, PathUtil.name(path), files, job);
-            if (files.isEmpty()) return "There are no files to send (empty folders can't be sent)";
-            List<Item> list = new ArrayList<>(files.keySet());
-            job.setCurrent("Waiting for " + peer.alias + " to accept");
-            Client.Offer offer = null;
-            String pin = null;
-            while (offer == null) {
-                try {
-                    offer = client.offer(peer, self(), list, pin, job);
-                } catch (Client.PinRequired e) {
-                    pin = askPin(peer.alias, job);
-                    if (pin == null) return "Cancelled";
-                }
-            }
-            long total = 0;
-            for (Item f : list) if (offer.tokens.containsKey(f.id)) total += f.size;
-            job.setTotal(total);
-            int sent = 0;
-            boolean complete = false;
-            try {
-                for (Item f : list) {
-                    if (!offer.tokens.containsKey(f.id)) continue;
-                    job.check();
-                    job.setCurrent(f.name);
-                    try (InputStream in = fs.openRead(files.get(f))) {
-                        client.upload(peer, offer, f, in, job);
-                    }
-                    sent++;
-                }
-                complete = true;
-            } finally {
-                if (!complete) client.cancel(peer, offer.sessionId);
-            }
-            return "Sent " + sent + " of " + list.size() + " file(s)";
+            return files;
         });
+    }
+
+    public void sendText(Device peer, String text) {
+        app.jobs().runNetwork("Message to " + peer.alias, job -> {
+            if (client == null) throw new IOException("LocalSend is not ready");
+            Transfers.Record record = record(peer, job);
+            record.message = text;
+            Item item = Item.message("message", text);
+            record.state = Transfers.State.ACTIVE;
+            try {
+                Client.Offer offer = offer(peer, java.util.Collections.singletonList(item), job);
+                if (offer == null) {
+                    record.finish(Transfers.State.CANCELLED, null);
+                    return "Cancelled";
+                }
+                // Some receivers ask for the message as a file instead.
+                if (offer.tokens.containsKey(item.id)) {
+                    client.upload(peer, offer, item, new java.io.ByteArrayInputStream(
+                            text.getBytes(java.nio.charset.StandardCharsets.UTF_8)), job);
+                }
+                record.finish(Transfers.State.DONE, null);
+                return "Message sent";
+            } catch (IOException e) {
+                record.finish(job.isCancelled() ? Transfers.State.CANCELLED : Transfers.State.FAILED,
+                        e.getMessage());
+                throw e;
+            } finally {
+                transfers.changed();
+                saveHistory();
+            }
+        });
+    }
+
+    /** Tries an unfinished transfer again. */
+    public void retry(Transfers.Record old) {
+        Device known = peers.get(old.fingerprint);
+        control.execute(() -> {
+            Device peer = known;
+            try {
+                if (peer == null) peer = find(old.ip);
+                if (!old.fingerprint.isEmpty() && !old.fingerprint.equals(peer.fingerprint)) {
+                    throw new IOException("A different device now has that address");
+                }
+            } catch (IOException e) {
+                app.jobs().external("Sending to " + old.peer).finish("Can't reach it. " + e.getMessage());
+                return;
+            }
+            if (!old.message.isEmpty()) {
+                sendText(peer, old.message);
+                return;
+            }
+            Fs fs = app.places().fs(old.folder);
+            if (fs == null) {
+                app.jobs().external("Sending to " + old.peer).finish("The files are no longer available");
+                return;
+            }
+            start(peer, fs, job -> {
+                Map<Item, String> files = new LinkedHashMap<>();
+                for (Transfers.File f : old.files) {
+                    if (f.state == Transfers.State.DONE || f.source == null) continue;
+                    Entry now = fs.stat(f.source);
+                    if (now == null) throw new IOException("No longer exists: " + f.name);
+                    files.put(new Item("f" + files.size(), f.name, now.size, now.modified, null), f.source);
+                }
+                return files;
+            });
+        });
+    }
+
+    private interface Gather {
+        Map<Item, String> files(Progress progress) throws IOException;
+    }
+
+    private Transfers.Record record(Device peer, Jobs.Job job) {
+        Transfers.Record r = transfers.add(true, peer.alias, peer.fingerprint, peer.ip,
+                System.currentTimeMillis());
+        r.cancel = job::cancel;
+        return r;
+    }
+
+    /** Returns null if the person gave up on entering a PIN. */
+    private Client.Offer offer(Device peer, List<Item> list, Jobs.Job job) throws IOException {
+        job.setCurrent("Waiting for " + peer.alias + " to accept");
+        String pin = null;
+        while (true) {
+            try {
+                return client.offer(peer, self(), list, pin, job);
+            } catch (Client.PinRequired e) {
+                pin = askPin(peer.alias, job);
+                if (pin == null) return null;
+            }
+        }
+    }
+
+    private void start(Device peer, Fs fs, Gather gather) {
+        app.jobs().runNetwork("Sending to " + peer.alias, job -> {
+            if (client == null) throw new IOException("LocalSend is not ready");
+            Transfers.Record record = record(peer, job);
+            record.folder = fs.id();
+            try {
+                Map<Item, String> files = gather.files(job);
+                if (files.isEmpty()) {
+                    record.finish(Transfers.State.FAILED, "There were no files to send");
+                    return "There are no files to send (empty folders can't be sent)";
+                }
+                List<Item> list = new ArrayList<>(files.keySet());
+                Map<Item, Transfers.File> rows = new LinkedHashMap<>();
+                for (Item f : list) {
+                    Transfers.File row = new Transfers.File(f.name, f.size, files.get(f));
+                    rows.put(f, row);
+                    record.files.add(row);
+                }
+                transfers.changed();
+                Client.Offer offer = offer(peer, list, job);
+                if (offer == null) {
+                    record.finish(Transfers.State.CANCELLED, null);
+                    return "Cancelled";
+                }
+                long total = 0;
+                for (Item f : list) {
+                    if (offer.tokens.containsKey(f.id)) total += f.size;
+                    else rows.get(f).state = Transfers.State.DECLINED;
+                }
+                job.setTotal(total);
+                record.state = Transfers.State.ACTIVE;
+                transfers.changed();
+                int sent = 0;
+                boolean complete = false;
+                try {
+                    for (Item f : list) {
+                        if (!offer.tokens.containsKey(f.id)) continue;
+                        job.check();
+                        job.setCurrent(f.name);
+                        Transfers.File row = rows.get(f);
+                        row.state = Transfers.State.ACTIVE;
+                        try (InputStream in = counting(fs.openRead(files.get(f)), record, row)) {
+                            client.upload(peer, offer, f, in, job);
+                        }
+                        row.state = Transfers.State.DONE;
+                        sent++;
+                    }
+                    complete = true;
+                } finally {
+                    if (!complete) client.cancel(peer, offer.sessionId);
+                }
+                record.finish(Transfers.State.DONE, null);
+                return "Sent " + sent + " of " + list.size() + " file(s)";
+            } catch (IOException | RuntimeException e) {
+                record.finish(job.isCancelled() ? Transfers.State.CANCELLED : Transfers.State.FAILED,
+                        e.getMessage());
+                throw e;
+            } finally {
+                transfers.changed();
+                saveHistory();
+            }
+        });
+    }
+
+    private static InputStream counting(InputStream in, Transfers.Record record, Transfers.File row) {
+        return new FilterInputStream(in) {
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                int n = super.read(b, off, len);
+                if (n > 0) {
+                    row.done += n;
+                    record.rate.sample(System.currentTimeMillis(), record.done());
+                }
+                return n;
+            }
+        };
     }
 
     private static void collect(Fs fs, String path, String name, Map<Item, String> out, Progress progress)

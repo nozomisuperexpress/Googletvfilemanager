@@ -23,7 +23,15 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew assembleRelease
+      - name: Build
+        shell: bash
+        run: ./gradlew assembleRelease 2>&1 | tee build.log
+      - name: Report build errors
+        if: failure()
+        run: |
+          test -f build.log || exit 0
+          msg=$(grep -E -A4 'error:|What went wrong' build.log | head -c 60000 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Build log::$msg"
       - run: cp app/build/outputs/apk/release/app-release.apk "TVFiles-1.0.${GITHUB_RUN_NUMBER}-armeabi-v7a.apk"
       - name: Check the APK
         run: |
@@ -52,4 +60,43 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew testReleaseUnitTest
+      # A real file server for the network share tests.
+      - name: Start Samba
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba > /dev/null
+          sudo useradd -M tv
+          printf 'secret\nsecret\n' | sudo smbpasswd -a -s tv
+          sudo mkdir -p /srv/media /srv/long /srv/hidden
+          sudo chown tv /srv/media /srv/long /srv/hidden
+          sudo tee /etc/samba/smb.conf > /dev/null <<'CONF'
+          [global]
+            server role = standalone server
+            server min protocol = SMB2
+          [media]
+            path = /srv/media
+            read only = no
+          [A share with a longer name]
+            path = /srv/long
+          [hidden$]
+            path = /srv/hidden
+          CONF
+          sudo systemctl restart smbd
+      - name: Test
+        shell: bash
+        env:
+          SMB_TEST_HOST: 127.0.0.1
+        run: ./gradlew testReleaseUnitTest 2>&1 | tee test.log
+      - name: Report test results
+        if: always()
+        run: |
+          results=app/build/test-results/testReleaseUnitTest
+          if ls $results/*.xml > /dev/null 2>&1; then
+            summary=$(grep -h '<testsuite ' $results/*.xml | sed -E 's/.*name="([^"]*)" tests="([0-9]+)" skipped="([0-9]+)" failures="([0-9]+)" errors="([0-9]+)".*/\1: \2 tests, \3 skipped, \4 failed, \5 errors/' | awk '{printf "%s%%0A", $0}')
+            echo "::notice title=Test results::$summary"
+          fi
+      - name: Report test failures
+        if: failure()
+        run: |
+          msg=$( { grep -E -A4 'error:|What went wrong' test.log; grep -h -A8 -E '<(failure|error) ' app/build/test-results/testReleaseUnitTest/*.xml; } 2>/dev/null | head -c 30000 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Test log::$msg"

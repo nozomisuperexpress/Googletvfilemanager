@@ -3,6 +3,10 @@ package app.tvfiles;
 import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
+import app.tvfiles.core.Loc;
+import app.tvfiles.core.Undo;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class App extends Application {
     private static App instance;
@@ -10,6 +14,10 @@ public final class App extends Application {
     private Places places;
     private Jobs jobs;
     private LocalShare share;
+    private final Undo undo = new Undo();
+    private volatile int undoOffers;
+    private List<Loc> clipboard = new ArrayList<>();
+    private boolean cut;
     private int started;
 
     public static App get() { return instance; }
@@ -18,6 +26,24 @@ public final class App extends Application {
     public Jobs jobs() { return jobs; }
     public LocalShare share() { return share; }
     public boolean visible() { return started > 0; }
+
+    public Undo undo() { return undo; }
+    /** Changes each time something new can be undone, so the screen can offer it. */
+    public int undoOffers() { return undoOffers; }
+
+    public synchronized void offerUndo(Undo.Step step) {
+        undo.push(step);
+        undoOffers++;
+    }
+
+    // The clipboard is used on the screen's thread only.
+    public List<Loc> clipboard() { return clipboard; }
+    public boolean clipboardIsCut() { return cut; }
+
+    public void setClipboard(List<Loc> items, boolean move) {
+        clipboard = items;
+        cut = move;
+    }
 
     @Override public void onCreate() {
         super.onCreate();

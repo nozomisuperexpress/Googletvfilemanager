@@ -33,6 +33,8 @@ public final class Settings {
         public String user = "";
         public String password = "";
         public String domain = "";
+        /** The computer's network name, used to find it again if its address changes. */
+        public String computer = "";
 
         public String label() { return name.isEmpty() ? share + " on " + host : name; }
     }
@@ -46,6 +48,34 @@ public final class Settings {
 
     public boolean showHidden() { return prefs.getBoolean("hidden", false); }
     public void setShowHidden(boolean v) { prefs.edit().putBoolean("hidden", v).apply(); }
+
+    /** How long OK must be held to open the actions menu. */
+    public int holdMillis() { return prefs.getInt("hold", 2000); }
+    public void setHoldMillis(int v) { prefs.edit().putInt("hold", v).apply(); }
+
+    /** Empty border around the screen, in percent, for TVs that crop the picture. */
+    public int margin() { return prefs.getInt("margin", 0); }
+    public void setMargin(int v) { prefs.edit().putInt("margin", v).apply(); }
+
+    public boolean sidebarNarrow() { return prefs.getBoolean("narrow", false); }
+    public void setSidebarNarrow(boolean v) { prefs.edit().putBoolean("narrow", v).apply(); }
+
+    public enum QuickSave { OFF, FAVORITES, EVERYONE }
+
+    public QuickSave quickSave() {
+        try {
+            return QuickSave.valueOf(prefs.getString("quicksave", "OFF"));
+        } catch (IllegalArgumentException e) {
+            return QuickSave.OFF;
+        }
+    }
+    public void setQuickSave(QuickSave v) { prefs.edit().putString("quicksave", v.name()).apply(); }
+
+    public String favorites() { return prefs.getString("favorites", "[]"); }
+    public void setFavorites(String json) { prefs.edit().putString("favorites", json).apply(); }
+
+    public String history() { return prefs.getString("history", "[]"); }
+    public void setHistory(String json) { prefs.edit().putString("history", json).apply(); }
 
     public String tabs() { return prefs.getString("tabs", null); }
     public void setTabs(String json) { prefs.edit().putString("tabs", json).apply(); }
@@ -80,6 +110,7 @@ public final class Settings {
                 s.share = Json.string(m, "share", "");
                 s.user = Json.string(m, "user", "");
                 s.domain = Json.string(m, "domain", "");
+                s.computer = Json.string(m, "computer", "");
                 try {
                     s.password = new String(decrypt(Json.string(m, "password", "")), StandardCharsets.UTF_8);
                 } catch (GeneralSecurityException | IOException | IllegalArgumentException e) {
@@ -98,7 +129,7 @@ public final class Settings {
         List<Object> out = new ArrayList<>();
         for (Share s : shares) {
             out.add(Json.map("id", s.id, "name", s.name, "host", s.host, "share", s.share,
-                    "user", s.user, "domain", s.domain,
+                    "user", s.user, "domain", s.domain, "computer", s.computer,
                     "password", encrypt(s.password.getBytes(StandardCharsets.UTF_8))));
         }
         prefs.edit().putString("shares", Json.write(out)).apply();

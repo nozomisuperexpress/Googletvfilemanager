@@ -12,11 +12,17 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -27,11 +33,17 @@ import app.tvfiles.core.Entry;
 import app.tvfiles.core.Format;
 import app.tvfiles.core.Json;
 import app.tvfiles.core.Loc;
+import app.tvfiles.core.Undo;
+import app.tvfiles.core.Virtual;
+import app.tvfiles.localsend.Device;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** The two-pane screen, the transfer bar and drag and drop between panes. */
+/**
+ * The main screen: the sidebar, the two panes, the bars along the bottom, and the things that
+ * cross between them, such as drag and drop, shortcuts and menus.
+ */
 public final class MainActivity extends Activity {
     private final PaneView[] panes = new PaneView[2];
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -39,19 +51,34 @@ public final class MainActivity extends Activity {
     private Thumbs thumbs;
     private Actions actions;
     private FrameLayout root;
+    private LinearLayout content;
+    private Sidebar sidebar;
+    private LocalSendScreen localSend;
+    private MenuOverlay menus;
+
     private LinearLayout jobBar;
     private TextView jobText;
     private ProgressBar jobProgress;
     private TextView jobCancel;
     private Jobs.Job shownJob;
+    private LinearLayout undoBar;
+    private TextView undoText;
+    private TextView undoButton;
+    private long undoUntil;
+    private int seenOffers;
     private int seenGeneration;
+
     private int meta;
     private long backPressed;
     private AlertDialog permission;
 
+    private boolean mouseInUse;
+    private float pointerX, pointerY;
+    private long sideBackAt, secondaryAt;
+
     private TextView ghost;
-    private Loc dragFrom;
-    private List<String> dragNames;
+    private List<Loc> dragItems;
+    private String dragWhat;
     private PaneView dragOver;
     private float dragX, dragY;
 
@@ -64,17 +91,19 @@ public final class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             updateJobs();
+            sidebar.update();
+            localSend.update();
             handler.postDelayed(this, 300);
         }
     };
 
     private final Runnable dragScroll = new Runnable() {
         @Override public void run() {
-            if (dragNames == null) return;
+            if (dragItems == null) return;
             if (dragOver != null) {
                 int[] at = new int[2];
                 dragOver.files.getLocationOnScreen(at);
-                if (dragOver.files.autoScroll(dragY - at[1])) dragTarget(dragX, dragY);
+                if (dragOver.files.autoScroll(dragY - at[1])) refreshDrag(meta);
             }
             handler.postDelayed(this, 30);
         }
@@ -87,48 +116,75 @@ public final class MainActivity extends Activity {
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
+        content = new LinearLayout(this);
+        root.addView(content);
+
+        sidebar = new Sidebar(this);
+        content.addView(sidebar, new LinearLayout.LayoutParams(Ui.dp(this, 150),
+                LinearLayout.LayoutParams.MATCH_PARENT));
+
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        // A margin keeps content clear of TV overscan.
-        column.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-        root.addView(column);
+        content.addView(column, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1));
 
         LinearLayout row = new LinearLayout(this);
         for (int i = 0; i < 2; i++) {
             panes[i] = new PaneView(this);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);
-            if (i == 1) p.setMarginStart(Ui.dp(this, 6));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.MATCH_PARENT, 1);
+            if (i == 1) p.setMarginStart(Ui.dp(this, 2));
             row.addView(panes[i], p);
         }
         column.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
-        jobBar = new LinearLayout(this);
-        jobBar.setGravity(Gravity.CENTER_VERTICAL);
-        jobBar.setPadding(0, Ui.dp(this, 4), 0, 0);
+        jobBar = bar();
         jobText = Ui.text(this, "", 12, Ui.TEXT);
         jobBar.addView(jobText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         jobProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         jobProgress.setMax(1000);
         jobBar.addView(jobProgress, new LinearLayout.LayoutParams(Ui.dp(this, 200),
                 LinearLayout.LayoutParams.WRAP_CONTENT));
-        jobBar.addView(Ui.gap(this, 8));
         jobCancel = Ui.button(this, "Cancel", () -> {
             if (shownJob != null) shownJob.cancel();
         });
-        jobBar.addView(jobCancel);
-        jobBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams after = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        after.setMarginStart(Ui.dp(this, 8));
+        jobBar.addView(jobCancel, after);
         column.addView(jobBar);
 
+        undoBar = bar();
+        undoText = Ui.text(this, "", 12, Ui.TEXT);
+        undoBar.addView(undoText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        undoButton = Ui.button(this, "Undo", () -> {
+            hideUndo();
+            actions.undo();
+        });
+        undoButton.setCompoundDrawablesRelativeWithIntrinsicBounds(R_UNDO, 0, 0, 0);
+        undoButton.setCompoundDrawablePadding(Ui.dp(this, 6));
+        undoBar.addView(undoButton);
+        column.addView(undoBar);
+
+        localSend = new LocalSendScreen(this);
+        localSend.setVisibility(View.GONE);
+        root.addView(localSend);
+
+        menus = new MenuOverlay(this);
+        root.addView(menus);
+
         ghost = Ui.text(this, "", 13, 0xFFFFFFFF);
-        ghost.setBackgroundColor(0xEE2F66C8);
+        ghost.setBackground(Ui.round(this, 0xEE2F66C8));
         ghost.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        ghost.setMaxWidth(Ui.dp(this, 320));
+        ghost.setMaxWidth(Ui.dp(this, 360));
         ghost.setVisibility(View.GONE);
         root.addView(ghost, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT));
 
+        seenOffers = App.get().undoOffers();
         restore();
         setContentView(root);
+        applySettings();
+        hideSystemBars();
         root.getViewTreeObserver().addOnGlobalFocusChangeListener((old, now) -> {
             for (View v = now; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
                 if (v instanceof PaneView) setActive((PaneView) v);
@@ -142,6 +198,37 @@ public final class MainActivity extends Activity {
         filter.addAction(Intent.ACTION_MEDIA_REMOVED);
         filter.addDataScheme("file");
         registerReceiver(mounts, filter, Context.RECEIVER_NOT_EXPORTED);
+    }
+
+    private static final int R_UNDO = app.tvfiles.R.drawable.ic_undo;
+
+    private LinearLayout bar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(Ui.BAR);
+        bar.setPadding(Ui.dp(this, 8), Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3));
+        bar.setVisibility(View.GONE);
+        return bar;
+    }
+
+    /** Applies the screen margin and sidebar width. */
+    void applySettings() {
+        app.tvfiles.Settings s = App.get().settings();
+        DisplayMetrics screen = getResources().getDisplayMetrics();
+        int x = screen.widthPixels * s.margin() / 100;
+        int y = screen.heightPixels * s.margin() / 100;
+        root.setPadding(x, y, x, y);
+        sidebar.getLayoutParams().width = Ui.dp(this, s.sidebarNarrow() ? 40 : 150);
+        sidebar.requestLayout();
+        sidebar.rebuild();
+    }
+
+    private void hideSystemBars() {
+        getWindow().setDecorFitsSystemWindows(false);
+        WindowInsetsController controller = getWindow().getInsetsController();
+        if (controller == null) return;
+        controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        controller.hide(WindowInsets.Type.systemBars());
     }
 
     private void restore() {
@@ -174,6 +261,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         reloadBoth();
         handler.post(tick);
+        App.get().share().search();
         checkPermission();
     }
 
@@ -223,11 +311,12 @@ public final class MainActivity extends Activity {
         }
     }
 
-    // ---- Panes
+    // ---- Panes and focus
 
     Actions actions() { return actions; }
     Thumbs thumbs() { return thumbs; }
     int metaState() { return meta; }
+    PaneView activePane() { return active; }
     PaneView other(PaneView pane) { return pane == panes[0] ? panes[1] : panes[0]; }
 
     void setActive(PaneView pane) {
@@ -236,12 +325,20 @@ public final class MainActivity extends Activity {
         App.get().share().setCurrentFolder(pane.tab().loc);
     }
 
-    void focusSide(PaneView from, int side) {
-        if (panes[side] != from) panes[side].files.requestFocus();
+    void focusFiles() { active.files.requestFocus(); }
+
+    void focusLeft(PaneView from) {
+        if (from == panes[0]) sidebar.focusIn();
+        else panes[0].files.requestFocus();
     }
 
-    void focusJobBar() {
-        if (jobBar.getVisibility() == View.VISIBLE) jobCancel.requestFocus();
+    void focusRight(PaneView from) {
+        if (from == panes[0]) panes[1].files.requestFocus();
+    }
+
+    void focusBottomBar() {
+        if (undoBar.getVisibility() == View.VISIBLE) undoButton.requestFocus();
+        else if (jobBar.getVisibility() == View.VISIBLE) jobCancel.requestFocus();
     }
 
     void redraw() {
@@ -251,11 +348,45 @@ public final class MainActivity extends Activity {
     void reloadBoth() {
         thumbs.forgetFailures();
         for (PaneView p : panes) p.reload();
+        sidebar.refreshSpace();
     }
 
-    /** Redraws both panes after a setting that affects them. */
-    void refreshBoth() {
-        reloadBoth();
+    // ---- LocalSend
+
+    void showLocalSend(List<Loc> files) {
+        menus.close();
+        content.setVisibility(View.INVISIBLE);
+        localSend.setVisibility(View.VISIBLE);
+        localSend.open(files);
+    }
+
+    void hideLocalSend() {
+        localSend.setVisibility(View.GONE);
+        content.setVisibility(View.VISIBLE);
+        focusFiles();
+    }
+
+    private boolean localSendOpen() { return localSend.getVisibility() == View.VISIBLE; }
+
+    // ---- Menus
+
+    /** Shows a menu in the style that suits what was last used: mouse or remote. */
+    void showMenu(MenuList menu, String title) {
+        if (mouseInUse) menus.show(menu, pointerX, pointerY, false);
+        else menu.showLarge(this, title);
+    }
+
+    void showPopup(MenuList menu, float rawX, float rawY, boolean fromKeys) {
+        menus.show(menu, rawX, rawY, fromKeys);
+    }
+
+    boolean mouseInUse() { return mouseInUse; }
+
+    // ---- Jobs and undo
+
+    private void hideUndo() {
+        if (undoButton.isFocused()) focusFiles();
+        undoBar.setVisibility(View.GONE);
     }
 
     private void updateJobs() {
@@ -270,7 +401,7 @@ public final class MainActivity extends Activity {
             }
         }
         if (shownJob == null) {
-            if (jobCancel.isFocused()) active.files.requestFocus();
+            if (jobCancel.isFocused()) focusFiles();
             jobBar.setVisibility(View.GONE);
         } else {
             long total = shownJob.totalBytes();
@@ -287,57 +418,209 @@ public final class MainActivity extends Activity {
             seenGeneration = jobs.generation();
             reloadBoth();
         }
+        long now = SystemClock.uptimeMillis();
+        if (App.get().undoOffers() != seenOffers) {
+            seenOffers = App.get().undoOffers();
+            Undo.Step step = App.get().undo().peek();
+            if (step != null) {
+                undoText.setText(step.title());
+                undoBar.setVisibility(View.VISIBLE);
+                undoUntil = now + 10000;
+            }
+        } else if (undoBar.getVisibility() == View.VISIBLE && now > undoUntil && !undoButton.isFocused()) {
+            hideUndo();
+        }
         for (String report : jobs.takeReports()) {
             if (report.contains("\n")) Ui.message(this, "Finished with problems", report);
+            else if (undoBar.getVisibility() == View.VISIBLE) undoText.setText(report);
             else Ui.toast(this, report);
         }
     }
 
-    // ---- Keys
+    // ---- Keys and pointer
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         meta = event.getMetaState();
         int key = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
-        // Some TVs report the right mouse button as Back.
-        if (key == KeyEvent.KEYCODE_BACK && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            if (!down) active.files.contextFromMouse();
+        if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_BUTTON_A) mouseInUse = false;
+        // Mouse side buttons, and the right button on TVs that report it as Back.
+        if ((key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_FORWARD)
+                && event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+            if (!down) mouseKey(key);
             return true;
         }
-        if (key == KeyEvent.KEYCODE_ESCAPE && dragNames != null) {
-            if (down) dragCancel();
+        if (menus.isOpen()) return menus.key(event);
+        if (dragItems != null) {
+            if (key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BACK) {
+                if (down) dragCancel();
+            } else {
+                refreshDrag(meta);
+            }
             return true;
         }
-        if (key == KeyEvent.KEYCODE_TAB) {
-            if (down) other(active).files.requestFocus();
-            return true;
+        if (localSendOpen()) {
+            if (key == KeyEvent.KEYCODE_ESCAPE) {
+                if (!down) hideLocalSend();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
         }
-        if (down && event.isCtrlPressed() && key == KeyEvent.KEYCODE_T) {
-            active.newTab();
-            return true;
+        for (PaneView p : panes) {
+            if (!p.renaming()) continue;
+            if (key == KeyEvent.KEYCODE_ESCAPE || key == KeyEvent.KEYCODE_BACK) {
+                if (down) p.endRename(false);
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
         }
-        if (down && event.isCtrlPressed() && key == KeyEvent.KEYCODE_W) {
-            active.close(active.currentTab());
+        if (getCurrentFocus() instanceof EditText) return super.dispatchKeyEvent(event);
+        Runnable shortcut = shortcut(event);
+        if (shortcut != null) {
+            if (down && event.getRepeatCount() == 0) shortcut.run();
             return true;
         }
         return super.dispatchKeyEvent(event);
     }
 
+    private Runnable shortcut(KeyEvent event) {
+        boolean ctrl = event.isCtrlPressed();
+        boolean shift = event.isShiftPressed();
+        boolean alt = event.isAltPressed();
+        PaneView p = active;
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_TAB:
+                return () -> other(p).files.requestFocus();
+            case KeyEvent.KEYCODE_C:
+                return ctrl ? () -> actions.copy(p) : null;
+            case KeyEvent.KEYCODE_X:
+                return ctrl ? () -> actions.cut(p) : null;
+            case KeyEvent.KEYCODE_V:
+                return ctrl ? () -> actions.paste(p) : null;
+            case KeyEvent.KEYCODE_Z:
+                return ctrl ? () -> {
+                    hideUndo();
+                    actions.undo();
+                } : null;
+            case KeyEvent.KEYCODE_A:
+                return ctrl ? () -> actions.selectAll(p) : null;
+            case KeyEvent.KEYCODE_T:
+                return ctrl ? () -> p.newTab() : null;
+            case KeyEvent.KEYCODE_W:
+                return ctrl ? () -> p.close(p.currentTab()) : null;
+            case KeyEvent.KEYCODE_F:
+                return ctrl ? () -> actions.search(p) : null;
+            case KeyEvent.KEYCODE_N:
+                return ctrl && shift ? () -> actions.newFolder(p) : null;
+            case KeyEvent.KEYCODE_F2:
+                return () -> actions.rename(p);
+            case KeyEvent.KEYCODE_F5:
+                return this::reloadBoth;
+            case KeyEvent.KEYCODE_F10:
+                return shift ? () -> actions.keyboardMenu(p) : null;
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return () -> actions.deleteSelected(p, shift);
+            case KeyEvent.KEYCODE_DEL:
+                return p::up;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return alt ? p::back : null;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return alt ? p::forward : null;
+            case KeyEvent.KEYCODE_ENTER:
+                return alt ? () -> actions.propertiesOfSelection(p) : null;
+            default:
+                return null;
+        }
+    }
+
+    private PaneView paneUnderPointer() {
+        for (PaneView p : panes) if (PaneView.contains(p, pointerX, pointerY)) return p;
+        return active;
+    }
+
+    private void mouseKey(int key) {
+        long now = SystemClock.uptimeMillis();
+        if (key == KeyEvent.KEYCODE_FORWARD) {
+            if (!localSendOpen()) paneUnderPointer().forward();
+        } else if (now - sideBackAt < 3000) {
+            sideBackAt = 0;
+            if (menus.isOpen()) menus.close();
+            else if (localSendOpen()) hideLocalSend();
+            else paneUnderPointer().back();
+        } else if (now - secondaryAt > 700) {
+            // A right click that arrived only as a key.
+            mouseInUse = true;
+            if (menus.isOpen()) {
+                menus.close();
+                return;
+            }
+            if (localSendOpen()) return;
+            for (PaneView p : panes) {
+                if (PaneView.contains(p.files, pointerX, pointerY)) {
+                    p.files.contextAt(pointerX, pointerY);
+                    return;
+                }
+                int tab = p.tabAt(pointerX, pointerY);
+                if (tab >= 0) {
+                    actions.tabMenu(p, tab);
+                    return;
+                }
+            }
+            sidebar.contextAt(pointerX, pointerY);
+        }
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        pointerX = event.getRawX();
+        pointerY = event.getRawY();
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mouseInUse = true;
+            if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
+                secondaryAt = SystemClock.uptimeMillis();
+            }
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            pointerX = event.getRawX();
+            pointerY = event.getRawY();
+            if (event.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS) {
+                if (event.getActionButton() == MotionEvent.BUTTON_BACK) {
+                    sideBackAt = SystemClock.uptimeMillis();
+                }
+                if (event.getActionButton() == MotionEvent.BUTTON_SECONDARY) {
+                    secondaryAt = SystemClock.uptimeMillis();
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         meta = 0;
+        if (focused) hideSystemBars();
     }
 
     @Override @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (dragNames != null) {
+        if (menus.isOpen()) {
+            menus.close();
+        } else if (localSendOpen()) {
+            hideLocalSend();
+        } else if (dragItems != null) {
             dragCancel();
         } else if (active.tab().selection.marking() || active.tab().selection.count() > 1) {
             active.tab().selection.clear();
             active.updateStatus();
             redraw();
         } else if (!active.files.isFocused()) {
-            active.files.requestFocus();
+            focusFiles();
+        } else if (Virtual.isVirtual(active.tab().loc)) {
+            if (active.tab().history.canGoBack()) active.back();
+            else active.navigate(App.get().places().home(), null);
         } else if (active.canGoUp()) {
             active.up();
         } else if (System.currentTimeMillis() - backPressed < 2500) {
@@ -355,36 +638,72 @@ public final class MainActivity extends Activity {
         Loc folder;
         int item = -1;
         int tab = -1;
+        boolean trashButton;
+        Sidebar.Target side;
+        Device device;
     }
 
-    void dragStart(PaneView pane, float rawX, float rawY) {
+    void dragStart(PaneView pane, float rawX, float rawY, int modifiers) {
         List<Entry> targets = pane.tab().selection.targets();
         if (targets.isEmpty()) return;
-        dragFrom = pane.tab().loc;
-        dragNames = new ArrayList<>();
-        for (Entry e : targets) dragNames.add(e.name);
+        Loc folder = pane.tab().loc;
+        dragItems = new ArrayList<>();
+        for (Entry e : targets) dragItems.add(e.at(folder));
+        dragWhat = targets.size() == 1 ? targets.get(0).title() : targets.size() + " items";
         ghost.setVisibility(View.VISIBLE);
-        dragMove(rawX, rawY, meta);
+        dragMove(rawX, rawY, modifiers);
         handler.post(dragScroll);
     }
 
     void dragMove(float rawX, float rawY, int modifiers) {
-        if (dragNames == null) return;
+        if (dragItems == null) return;
         dragX = rawX;
         dragY = rawY;
-        String what = dragNames.size() == 1 ? dragNames.get(0) : dragNames.size() + " items";
-        String how = (modifiers & KeyEvent.META_CTRL_ON) != 0 ? "Copy: "
-                : (modifiers & KeyEvent.META_SHIFT_ON) != 0 ? "Move: " : "";
-        ghost.setText(how + what);
+        refreshDrag(modifiers);
+    }
+
+    /** Updates the highlight and the label that follows the pointer. */
+    private void refreshDrag(int modifiers) {
+        boolean copy = (modifiers & KeyEvent.META_CTRL_ON) != 0;
+        Drop drop = dragTarget(dragX, dragY, copy);
+        String label;
+        if (drop == null) {
+            label = (copy ? "Copy " : "Move ") + dragWhat;
+        } else if (drop.device != null) {
+            label = "Send " + dragWhat + " to " + drop.device.alias;
+        } else if (Virtual.isTrash(drop.folder)) {
+            label = "Move " + dragWhat + " to trash";
+        } else {
+            label = (copy ? "Copy " : "Move ") + dragWhat + "  →  " + App.get().places().title(drop.folder);
+        }
+        ghost.setText(label);
         int[] origin = new int[2];
         root.getLocationOnScreen(origin);
-        ghost.setTranslationX(rawX - origin[0] + Ui.dp(this, 14));
-        ghost.setTranslationY(rawY - origin[1] + Ui.dp(this, 14));
-        dragTarget(rawX, rawY);
+        float x = dragX - origin[0] + Ui.dp(this, 14);
+        if (ghost.getWidth() > 0) x = Math.min(x, root.getWidth() - ghost.getWidth());
+        ghost.setTranslationX(x - root.getPaddingLeft());
+        ghost.setTranslationY(dragY - origin[1] + Ui.dp(this, 14) - root.getPaddingTop());
+    }
+
+    /** Whether dropping the dragged items there would do something. */
+    private boolean accepts(Loc folder, boolean copy) {
+        if (Virtual.isSearch(folder)) return false;
+        if (Virtual.isTrash(folder)) {
+            for (Loc item : dragItems) if (!Virtual.insideTrash(item)) return true;
+            return false;
+        }
+        if (Virtual.insideTrash(folder)) return false;
+        boolean elsewhere = copy;
+        for (Loc item : dragItems) {
+            // A folder can't go into itself.
+            if (item.fs.equals(folder.fs) && (folder.path + "/").startsWith(item.path + "/")) return false;
+            elsewhere |= !item.parent().equals(folder);
+        }
+        return elsewhere;
     }
 
     /** Works out and highlights what is under the pointer. */
-    private Drop dragTarget(float rawX, float rawY) {
+    private Drop dragTarget(float rawX, float rawY, boolean copy) {
         Drop drop = null;
         dragOver = null;
         for (PaneView pane : panes) {
@@ -394,67 +713,76 @@ public final class MainActivity extends Activity {
                 drop.pane = pane;
                 drop.tab = tab;
                 drop.folder = pane.tabLoc(tab);
-            } else if (PaneView.contains(pane.files, rawX, rawY) && pane.tab().error == null) {
-                int[] at = new int[2];
-                pane.files.getLocationOnScreen(at);
+            } else if (pane.trashAt(rawX, rawY)) {
                 drop = new Drop();
                 drop.pane = pane;
-                drop.folder = pane.tab().loc;
+                drop.trashButton = true;
+                drop.folder = Virtual.trash();
+            } else if (PaneView.contains(pane.files, rawX, rawY)) {
+                dragOver = pane;
+                int[] at = new int[2];
+                pane.files.getLocationOnScreen(at);
                 int item = pane.files.folderAt(rawX - at[0], rawY - at[1]);
                 if (item >= 0) {
-                    String name = pane.tab().selection.items().get(item).name;
-                    // A dragged folder can't be dropped onto itself.
-                    if (!(drop.folder.equals(dragFrom) && dragNames.contains(name))) {
+                    Loc folder = pane.tab().selection.items().get(item).at(pane.tab().loc);
+                    if (accepts(folder, copy)) {
+                        drop = new Drop();
+                        drop.pane = pane;
                         drop.item = item;
-                        drop.folder = drop.folder.child(name);
+                        drop.folder = folder;
                     }
                 }
-                dragOver = pane;
+                if (drop == null && pane.tab().error == null) {
+                    drop = new Drop();
+                    drop.pane = pane;
+                    drop.folder = pane.tab().loc;
+                }
             }
         }
+        if (drop == null) {
+            Sidebar.Target side = sidebar.targetAt(rawX, rawY);
+            if (side != null) {
+                drop = new Drop();
+                drop.side = side;
+                drop.device = side.device;
+                drop.folder = side.folder;
+            }
+        }
+        if (drop != null && drop.device == null && !accepts(drop.folder, copy)) drop = null;
         for (PaneView pane : panes) {
             boolean here = drop != null && drop.pane == pane;
             pane.showDropTab(here ? drop.tab : -1);
-            pane.files.showDrop(here ? drop.item : -1, here && drop.tab < 0 && drop.item < 0);
+            pane.showDropTrash(here && drop.trashButton);
+            pane.files.showDrop(here ? drop.item : -1,
+                    here && drop.tab < 0 && drop.item < 0 && !drop.trashButton);
         }
+        sidebar.showDrop(drop == null ? null : drop.side);
         return drop;
     }
 
     void dragEnd(float rawX, float rawY, int modifiers) {
-        if (dragNames == null) return;
-        Drop drop = dragTarget(rawX, rawY);
-        Loc from = dragFrom;
-        List<String> names = dragNames;
+        if (dragItems == null) return;
+        boolean copy = (modifiers & KeyEvent.META_CTRL_ON) != 0;
+        Drop drop = dragTarget(rawX, rawY, copy);
+        List<Loc> items = dragItems;
         dragCancel();
         if (drop == null) return;
-        boolean ctrl = (modifiers & KeyEvent.META_CTRL_ON) != 0;
-        boolean shift = (modifiers & KeyEvent.META_SHIFT_ON) != 0;
-        if (drop.folder.equals(from) && !ctrl) return;
-        Loc to = drop.folder;
-        if (ctrl) {
-            actions.transfer(from, names, to, false);
-        } else if (shift) {
-            actions.transfer(from, names, to, true);
-        } else {
-            String what = names.size() == 1 ? names.get(0) : names.size() + " items";
-            new Ui.Menu()
-                    .add("Copy here", () -> actions.transfer(from, names, to, false))
-                    .add("Move here", () -> actions.transfer(from, names, to, true))
-                    .add("Cancel", () -> { })
-                    .show(this, what + " → " + App.get().places().title(to));
-        }
+        if (drop.device != null) actions.send(drop.device, items);
+        else if (Virtual.isTrash(drop.folder)) actions.trash(items);
+        else actions.transfer(items, drop.folder, !copy);
     }
 
     void dragCancel() {
-        dragNames = null;
-        dragFrom = null;
+        dragItems = null;
         dragOver = null;
         handler.removeCallbacks(dragScroll);
         if (ghost == null) return;
         ghost.setVisibility(View.GONE);
         for (PaneView pane : panes) {
             pane.showDropTab(-1);
+            pane.showDropTrash(false);
             pane.files.showDrop(-1, false);
         }
+        sidebar.showDrop(null);
     }
 }

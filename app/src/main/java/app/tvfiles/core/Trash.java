@@ -54,12 +54,25 @@ public final class Trash {
         return new Item(holder, new File(data, source.getName()), source.getPath(), now);
     }
 
-    /** Removes the bookkeeping of an item whose file has been moved out of the trash. */
-    public static void forget(Item item) {
-        if (item.file.exists()) return;
-        new File(item.holder, INFO).delete();
-        new File(item.holder, DATA).delete();
-        item.holder.delete();
+    /** After a file has been moved out of the trash by path, removes its bookkeeping. */
+    public static void forgetMoved(String path) {
+        File file = new File(path);
+        File data = file.getParentFile();
+        if (file.exists() || data == null || !data.getName().equals(DATA)) return;
+        File holder = data.getParentFile();
+        if (holder == null || holder.getParentFile() == null
+                || !holder.getParentFile().getName().equals(DIR)) return;
+        new File(holder, INFO).delete();
+        data.delete();
+        holder.delete();
+    }
+
+    /** True for an item as listed in the trash, as opposed to something inside a trashed folder. */
+    public static boolean isTopItem(String path) {
+        File data = new File(path).getParentFile();
+        File holder = data == null ? null : data.getParentFile();
+        File trash = holder == null ? null : holder.getParentFile();
+        return trash != null && data.getName().equals(DATA) && trash.getName().equals(DIR);
     }
 
     public static List<Item> list(String volumeRoot) {
