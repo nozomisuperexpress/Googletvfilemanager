@@ -189,7 +189,7 @@ final class MenuOverlay extends FrameLayout {
         int scroll;
 
         final Runnable follow = () -> {
-            if (highlight >= 0 && menu.items.get(highlight).sub != null) openSub(this, highlight, false);
+            if (highlight >= 0 && this.menu.items.get(highlight).sub != null) openSub(this, highlight, false);
             else if (panels.indexOf(this) >= 0) closeBelow(panels.indexOf(this));
         };
 
