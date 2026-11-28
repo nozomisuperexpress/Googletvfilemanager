@@ -9,12 +9,12 @@ public final class Sorter {
 
     /** Folders always come first; the direction applies within each group. */
     public static Comparator<Entry> comparator(Key key, boolean ascending) {
-        Comparator<Entry> byName = (a, b) -> natural(a.name, b.name);
+        Comparator<Entry> byName = (a, b) -> natural(a.title(), b.title());
         Comparator<Entry> c;
         switch (key) {
             case SIZE: c = Comparator.<Entry>comparingLong(e -> e.size).thenComparing(byName); break;
             case DATE: c = Comparator.<Entry>comparingLong(e -> e.modified).thenComparing(byName); break;
-            case TYPE: c = Comparator.<Entry, String>comparing(e -> e.dir ? "" : PathUtil.extension(e.name))
+            case TYPE: c = Comparator.<Entry, String>comparing(e -> e.dir ? "" : PathUtil.extension(e.title()))
                     .thenComparing(byName); break;
             default: c = byName;
         }

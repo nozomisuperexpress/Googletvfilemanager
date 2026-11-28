@@ -132,7 +132,7 @@ public final class Client {
             Map<String, Object> m = response(c);
             Device d = Device.from(m, peer.ip, peer.port, peer.protocol);
             String fingerprint = pin.seen != null ? pin.seen : d.fingerprint;
-            return new Device(d.alias, fingerprint, peer.ip, peer.port, peer.protocol);
+            return new Device(d.alias, fingerprint, peer.ip, peer.port, peer.protocol, d.type);
         } finally {
             c.disconnect();
         }

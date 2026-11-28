@@ -88,7 +88,22 @@ public final class Selection {
         cursor = i;
     }
 
-    /** Remote toggle (Play/Pause, or OK while marking). */
+    /**
+     * A context menu opened on an item: it keeps a selection that includes the item,
+     * and otherwise selects just that one. An index of -1 means empty space.
+     */
+    public void context(int i) {
+        if (i < 0 || i >= items.size()) {
+            clear();
+            return;
+        }
+        if (!isSelected(i)) click(i, false, false);
+        cursor = i;
+    }
+
+    public boolean allSelected() { return !items.isEmpty() && selected.size() == items.size(); }
+
+    /** Toggle from a checkbox, Play/Pause, or OK while marking. */
     public void toggle(int i) {
         if (i < 0 || i >= items.size()) return;
         flip(i);

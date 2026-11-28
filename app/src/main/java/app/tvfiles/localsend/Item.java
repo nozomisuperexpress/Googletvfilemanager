@@ -13,7 +13,18 @@ public final class Item {
     public final long modified;
     public final String sha256;
 
+    public final String type;
+    /** For a text message, the message itself. */
+    public final String preview;
+
     public Item(String id, String name, long size, long modified, String sha256) {
+        this(id, name, size, modified, sha256, "application/octet-stream", null);
+    }
+
+    private Item(String id, String name, long size, long modified, String sha256, String type,
+            String preview) {
+        this.type = type;
+        this.preview = preview;
         this.id = id;
         this.name = name;
         this.size = size;
@@ -21,9 +32,17 @@ public final class Item {
         this.sha256 = sha256;
     }
 
+    /** A text message, sent the way LocalSend sends them. */
+    public static Item message(String id, String text) {
+        return new Item(id, id + ".txt", text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
+                0, null, "text/plain", text);
+    }
+
+    public boolean isMessage() { return preview != null && type.startsWith("text"); }
+
     Map<String, Object> toMap() {
-        Map<String, Object> m = Json.map("id", id, "fileName", name, "size", size,
-                "fileType", "application/octet-stream");
+        Map<String, Object> m = Json.map("id", id, "fileName", name, "size", size, "fileType", type);
+        if (preview != null) m.put("preview", preview);
         if (modified > 0) {
             m.put("metadata", Json.map("modified", Instant.ofEpochMilli(modified).toString()));
         }
@@ -46,6 +65,7 @@ public final class Item {
                 }
             }
         }
-        return new Item(id, name, size, modified, Json.string(m, "sha256", null));
+        return new Item(id, name, size, modified, Json.string(m, "sha256", null),
+                Json.string(m, "fileType", "application/octet-stream"), Json.string(m, "preview", null));
     }
 }

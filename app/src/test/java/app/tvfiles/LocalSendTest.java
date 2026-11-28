@@ -32,7 +32,7 @@ import org.junit.Test;
 
 public class LocalSendTest {
 
-    private static final class Host implements Server.Host {
+    private static class Host implements Server.Host {
         final Identity identity;
         String pin = "";
         boolean accept = true;
@@ -219,6 +219,71 @@ public class LocalSendTest {
                     "{\"info\":{},\"files\":{\"a\":{\"fileName\":\"a\",\"size\":1}}}");
             String end = host.finished.poll(5, TimeUnit.SECONDS);
             assertEquals("0|The sender stopped sending", end);
+        }
+    }
+
+    @Test public void acceptsOnlyTheChosenFiles() throws Exception {
+        Identity a = Identity.create(), b = Identity.create();
+        Map<String, byte[]> got = new HashMap<>();
+        LinkedBlockingQueue<Integer> ended = new LinkedBlockingQueue<>();
+        Progress counted = new Progress();
+        Host host = new Host(b) {
+            @Override public Server.Approval approve(Device sender, Map<String, Item> offered) {
+                return new Server.Approval() {
+                    @Override public boolean wants(Item file) { return !file.name.equals("no"); }
+                    @Override public Server.Output open(Item file) {
+                        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                        return new Server.Output() {
+                            @Override public void write(byte[] x, int off, int len) { bytes.write(x, off, len); }
+                            @Override public void commit() { got.put(file.name, bytes.toByteArray()); }
+                            @Override public void abort() { }
+                        };
+                    }
+                    @Override public Progress progress() { return counted; }
+                    @Override public void finished(int received, String problem) { ended.add(received); }
+                };
+            }
+        };
+        try (Server server = server(host)) {
+            Client client = new Client(a);
+            Device self = new Device("sender", a.fingerprint, "", 1, "https");
+            Device peer = new Device("r", b.fingerprint, "127.0.0.1", server.port(), "https");
+            Item yes = new Item("1", "yes", 2, 0, null), no = new Item("2", "no", 2, 0, null);
+            Client.Offer offer = client.offer(peer, self, Arrays.asList(yes, no), null, new Progress());
+            assertEquals(1, offer.tokens.size());
+            assertEquals(2, counted.totalBytes());
+            client.upload(peer, offer, yes, new ByteArrayInputStream(new byte[] {1, 2}), new Progress());
+            assertEquals(Integer.valueOf(1), ended.poll(5, TimeUnit.SECONDS));
+            assertEquals(1, got.size());
+        }
+    }
+
+    @Test public void deliversTextMessages() throws Exception {
+        Identity a = Identity.create(), b = Identity.create();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+        boolean[] allow = {true};
+        Host host = new Host(b) {
+            @Override public boolean message(Device sender, String text) {
+                if (allow[0]) messages.add(sender.alias + ": " + text);
+                return allow[0];
+            }
+        };
+        try (Server server = server(host)) {
+            Client client = new Client(a);
+            Device self = new Device("sender", a.fingerprint, "", 1, "https");
+            Device peer = new Device("r", b.fingerprint, "127.0.0.1", server.port(), "https");
+            Item text = Item.message("m1", "h\u00e9llo");
+            Client.Offer offer = client.offer(peer, self, Arrays.asList(text), null, new Progress());
+            assertTrue(offer.tokens.isEmpty());
+            assertEquals("sender: h\u00e9llo", messages.poll(5, TimeUnit.SECONDS));
+            allow[0] = false;
+            try {
+                client.offer(peer, self, Arrays.asList(text), null, new Progress());
+                fail("refused message");
+            } catch (IOException expected) {
+                // Declined.
+            }
+            assertTrue(!server.busy());
         }
     }
 }

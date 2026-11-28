@@ -28,7 +28,7 @@ public final class Format {
 
     public static String type(Entry e) {
         if (e.dir) return "Folder";
-        String ext = PathUtil.extension(e.name);
+        String ext = PathUtil.extension(e.title());
         return ext.isEmpty() ? "File" : ext.toUpperCase(Locale.ROOT);
     }
 

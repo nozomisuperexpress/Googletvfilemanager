@@ -15,6 +15,22 @@ public final class Transfer {
         public int skipped;
         public boolean cancelled;
         public final List<String> errors = new ArrayList<>();
+        /** What a move changed, so that it can be undone. */
+        public final Journal journal = new Journal();
+    }
+
+    public static final class Journal {
+        /** Pairs of original and new path, for each file or whole folder that moved. */
+        public final List<String[]> moved = new ArrayList<>();
+        public final List<String> createdFolders = new ArrayList<>();
+        /** Folders emptied and removed by the move, innermost first. */
+        public final List<String> removedFolders = new ArrayList<>();
+        /** Set when the move overwrote files, which undo cannot bring back. */
+        public boolean replaced;
+
+        public boolean isEmpty() {
+            return moved.isEmpty() && createdFolders.isEmpty() && removedFolders.isEmpty();
+        }
     }
 
     private final Fs from;
@@ -56,6 +72,22 @@ public final class Transfer {
             result.cancelled = true;
         } catch (IOException e) {
             result.errors.add(message(e));
+        }
+        return result;
+    }
+
+    /** Moves or copies one item to an exact path, which must be free. */
+    public Result moveTo(String source, String target) {
+        this.sources = java.util.Collections.singletonList(source);
+        try {
+            Entry entry = from.stat(source);
+            if (entry == null) throw new IOException("No longer exists");
+            if (to.stat(target) != null) throw new IOException("Something else is there now");
+            item(source, entry, PathUtil.parent(target), PathUtil.name(target));
+        } catch (Progress.Cancelled e) {
+            result.cancelled = true;
+        } catch (IOException | RuntimeException e) {
+            result.errors.add(PathUtil.name(target) + ": " + message(e));
         }
         return result;
     }
@@ -151,6 +183,7 @@ public final class Transfer {
             try {
                 from.rename(source, target);
                 result.files++;
+                result.journal.moved.add(new String[] {source, target});
                 return true;
             } catch (IOException ignored) {
                 // Different volume: fall through to copy, verify, delete.
@@ -164,6 +197,7 @@ public final class Transfer {
 
         if (entry.dir) {
             to.mkdir(target);
+            if (existing == null) result.journal.createdFolders.add(target);
             boolean complete = true;
             for (Entry child : from.list(source)) {
                 String childPath = PathUtil.join(source, child.name);
@@ -176,13 +210,20 @@ public final class Transfer {
                     complete = false;
                 }
             }
-            if (move && complete) from.delete(source);
+            if (move && complete) {
+                from.delete(source);
+                result.journal.removedFolders.add(source);
+            }
             return complete;
         }
 
         copyFile(source, entry, destDir, name, replace);
         result.files++;
-        if (move) from.delete(source);
+        if (replace) result.journal.replaced = true;
+        if (move) {
+            from.delete(source);
+            result.journal.moved.add(new String[] {source, target});
+        }
         return true;
     }
 

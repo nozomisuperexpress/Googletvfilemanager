@@ -30,7 +30,8 @@ public final class Trash {
 
     private Trash() {}
 
-    public static void move(String path, String volumeRoot) throws IOException {
+    /** Returns what was put in the trash. */
+    public static Item move(String path, String volumeRoot) throws IOException {
         File source = new File(path).getAbsoluteFile();
         File trash = new File(volumeRoot, DIR);
         String s = source.getPath() + "/";
@@ -42,14 +43,23 @@ public final class Trash {
         File data = new File(holder, DATA);
         if (!data.mkdirs()) throw new IOException("Can't create the trash folder");
         File info = new File(holder, INFO);
-        Files.write(info.toPath(),
-                (System.currentTimeMillis() + "\n" + source.getPath()).getBytes(StandardCharsets.UTF_8));
+        long now = System.currentTimeMillis();
+        Files.write(info.toPath(), (now + "\n" + source.getPath()).getBytes(StandardCharsets.UTF_8));
         if (!source.renameTo(new File(data, source.getName()))) {
             info.delete();
             data.delete();
             holder.delete();
             throw new IOException("Can't move " + source.getName() + " to the trash");
         }
+        return new Item(holder, new File(data, source.getName()), source.getPath(), now);
+    }
+
+    /** Removes the bookkeeping of an item whose file has been moved out of the trash. */
+    public static void forget(Item item) {
+        if (item.file.exists()) return;
+        new File(item.holder, INFO).delete();
+        new File(item.holder, DATA).delete();
+        item.holder.delete();
     }
 
     public static List<Item> list(String volumeRoot) {

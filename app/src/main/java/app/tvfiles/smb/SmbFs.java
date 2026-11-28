@@ -27,11 +27,14 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** A Windows (SMB 2/3) network share. */
 public final class SmbFs implements Fs {
     private final String id;
-    private final String host;
+    private String host;
+    private final String identityHost;
+    private final Supplier<String> relocate;
     private final String shareName;
     private final String user;
     private final String password;
@@ -40,9 +43,16 @@ public final class SmbFs implements Fs {
     private DiskShare share;
     private Connection connection;
 
-    public SmbFs(String id, String host, String shareName, String user, String password, String domain) {
+    /**
+     * The relocate function is asked for the computer's new address when the saved one stops
+     * answering; it may return null.
+     */
+    public SmbFs(String id, String host, String shareName, String user, String password, String domain,
+            Supplier<String> relocate) {
         this.id = id;
         this.host = host;
+        this.identityHost = host;
+        this.relocate = relocate;
         this.shareName = shareName;
         this.user = user;
         this.password = password;
@@ -56,29 +66,50 @@ public final class SmbFs implements Fs {
         if (share != null && connection.isConnected() && share.isConnected()) return share;
         close();
         try {
-            if (client == null) {
-                client = new SMBClient(SmbConfig.builder()
-                        .withTimeout(30, TimeUnit.SECONDS)
-                        .withSoTimeout(60, TimeUnit.SECONDS)
-                        .withSecurityProvider(new com.hierynomus.security.bc.BCSecurityProvider())
-                        .build());
+            if (client == null) client = newClient();
+            try {
+                connection = client.connect(hostName(host), port(host));
+            } catch (IOException unreachable) {
+                String moved = relocate == null ? null : relocate.get();
+                if (moved == null || moved.equals(host)) throw unreachable;
+                connection = client.connect(hostName(moved), port(moved));
+                host = moved;
             }
-            int port = 445;
-            String name = host;
-            int colon = host.lastIndexOf(':');
-            if (colon > 0 && host.indexOf(':') == colon) {
-                name = host.substring(0, colon);
-                port = Integer.parseInt(host.substring(colon + 1));
-            }
-            connection = client.connect(name, port);
-            AuthenticationContext auth = user.isEmpty() ? AuthenticationContext.guest()
-                    : new AuthenticationContext(user, password.toCharArray(), domain);
-            Session session = connection.authenticate(auth);
+            Session session = connection.authenticate(auth(user, password, domain));
             share = (DiskShare) session.connectShare(shareName);
             return share;
         } catch (IOException | RuntimeException e) {
             close();
             throw wrap(e);
+        }
+    }
+
+    static SMBClient newClient() {
+        return new SMBClient(SmbConfig.builder()
+                .withTimeout(30, TimeUnit.SECONDS)
+                .withSoTimeout(60, TimeUnit.SECONDS)
+                .withSecurityProvider(new com.hierynomus.security.bc.BCSecurityProvider())
+                .build());
+    }
+
+    static AuthenticationContext auth(String user, String password, String domain) {
+        return user.isEmpty() ? AuthenticationContext.guest()
+                : new AuthenticationContext(user, password.toCharArray(), domain);
+    }
+
+    /** The name in "name" or "name:port". */
+    public static String hostName(String host) {
+        int colon = host.lastIndexOf(':');
+        return colon > 0 && host.indexOf(':') == colon ? host.substring(0, colon) : host;
+    }
+
+    public static int port(String host) {
+        String name = hostName(host);
+        if (name.length() == host.length()) return 445;
+        try {
+            return Integer.parseInt(host.substring(name.length() + 1));
+        } catch (NumberFormatException e) {
+            return 445;
         }
     }
 
@@ -94,7 +125,7 @@ public final class SmbFs implements Fs {
         }
     }
 
-    private static IOException wrap(Exception e) {
+    static IOException wrap(Exception e) {
         return e instanceof IOException ? (IOException) e : new IOException("Network share: " + e.getMessage(), e);
     }
 
@@ -261,7 +292,7 @@ public final class SmbFs implements Fs {
 
     @Override public String identity(String path) {
         String p = path.endsWith("/") && path.length() > 1 ? path.substring(0, path.length() - 1) : path;
-        return ("smb://" + host + "/" + shareName + p).toLowerCase(Locale.ROOT);
+        return ("smb://" + identityHost + "/" + shareName + p).toLowerCase(Locale.ROOT);
     }
 
     @Override public long freeSpace(String path) {

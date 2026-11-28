@@ -40,9 +40,13 @@ public final class Server implements Closeable {
         Approval approve(Device sender, Map<String, Item> files) throws Exception;
         /** The sender gave up while approve was still waiting. */
         void withdrawn();
+        /** A text message arrived. Returns false to refuse it. */
+        default boolean message(Device sender, String text) { return false; }
     }
 
     public interface Approval {
+        /** Whether this file was accepted; the sender is not asked for the others. */
+        default boolean wants(Item file) { return true; }
         Output open(Item file) throws IOException;
         Progress progress();
         /** Called exactly once when the session ends. */
@@ -350,6 +354,15 @@ public final class Server implements Closeable {
             files.put(e.getKey(), Item.from(e.getKey(), Json.object(e.getValue())));
         }
         if (files.isEmpty()) throw Reply.error(400, "No files");
+        Item only = files.size() == 1 ? files.values().iterator().next() : null;
+        if (only != null && only.isMessage()) {
+            synchronized (this) {
+                if (busy()) throw Reply.error(409, "Blocked by another session");
+            }
+            if (!host.message(sender, only.preview)) throw Reply.error(403, "Rejected");
+            // The message came with the offer, so there is nothing left to transfer.
+            return new Reply(204, null);
+        }
         synchronized (this) {
             if (busy()) throw Reply.error(409, "Blocked by another session");
             waitingIp = r.ip;
@@ -368,19 +381,20 @@ public final class Server implements Closeable {
                     s.approval = approval;
                     s.touched = System.currentTimeMillis();
                     for (Item item : files.values()) {
+                        if (!approval.wants(item)) continue;
                         s.pending.put(item.id, item);
                         s.tokens.put(item.id, UUID.randomUUID().toString());
                     }
-                    session = s;
+                    if (!s.pending.isEmpty()) session = s;
                 }
             }
         }
-        if (s == null) {
-            if (approval != null) approval.finished(0, "Cancelled by sender");
+        if (s == null || s.pending.isEmpty()) {
+            if (approval != null) approval.finished(0, s == null ? "Cancelled by sender" : "Nothing accepted");
             throw Reply.error(403, "Rejected");
         }
         long total = 0;
-        for (Item item : files.values()) total += item.size;
+        for (Item item : s.pending.values()) total += item.size;
         approval.progress().setTotal(total);
         return new Reply(200, Json.map("sessionId", s.id, "files", s.tokens));
     }

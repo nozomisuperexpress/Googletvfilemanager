@@ -14,7 +14,15 @@ public final class Device {
     public final int port;
     public final String protocol;
 
+    /** "mobile", "desktop", "web", "headless", "server" or "". */
+    public final String type;
+
     public Device(String alias, String fingerprint, String ip, int port, String protocol) {
+        this(alias, fingerprint, ip, port, protocol, "");
+    }
+
+    public Device(String alias, String fingerprint, String ip, int port, String protocol, String type) {
+        this.type = type;
         this.alias = alias;
         this.fingerprint = fingerprint;
         this.ip = ip;
@@ -38,6 +46,6 @@ public final class Device {
         if (port < 1 || port > 65535) port = defaultPort;
         String protocol = Json.string(m, "protocol", defaultProtocol);
         return new Device(alias, Json.string(m, "fingerprint", ""), ip, (int) port,
-                "http".equals(protocol) ? "http" : "https");
+                "http".equals(protocol) ? "http" : "https", Json.string(m, "deviceType", ""));
     }
 }
