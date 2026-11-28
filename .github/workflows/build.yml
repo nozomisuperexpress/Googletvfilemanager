@@ -25,6 +25,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew assembleRelease
       - run: cp app/build/outputs/apk/release/app-release.apk "TVFiles-1.0.${GITHUB_RUN_NUMBER}-armeabi-v7a.apk"
+      - name: Check the APK
+        run: |
+          apk=$(ls TVFiles-*.apk)
+          abis=$(unzip -Z1 "$apk" 'lib/*' | cut -d/ -f2 | sort -u | paste -sd' ' -)
+          badging=$("$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/aapt2" dump badging "$apk")
+          minsdk=$(echo "$badging" | grep -iE '^(min)?sdkVersion' | head -1 | cut -d"'" -f2)
+          echo "::notice title=APK::$apk, $(stat -c %s "$apk") bytes, native code: $abis, minimum SDK: $minsdk"
+          test "$abis" = "armeabi-v7a"
+          test "$minsdk" = "34"
       - uses: actions/upload-artifact@v4
         with:
           name: TVFiles-apk
