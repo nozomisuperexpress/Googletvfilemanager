@@ -202,7 +202,6 @@ public final class Smoke extends Instrumentation {
             clear(leftPane);
             drag(item(leftPane, "c.txt"), inside(rightPane.files, 0.5f, 0.5f), CTRL);
             waitFor("copied", () -> new File(right, "c.txt").isFile() && new File(left, "c.txt").isFile());
-            key(KeyEvent.KEYCODE_SHIFT_LEFT, 0);
             settle();
         });
         step("drag onto a folder", () -> {
@@ -265,6 +264,36 @@ public final class Smoke extends Instrumentation {
             key(KeyEvent.KEYCODE_W, CTRL);
             waitFor("one tab", () -> leftPane.tabCount() == 1);
             settle();
+        });
+        step("remote: Play/Pause selects several, Back clears", () -> {
+            cursor(leftPane, "a.txt");
+            key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0);
+            key(KeyEvent.KEYCODE_DPAD_DOWN, 0);
+            key(KeyEvent.KEYCODE_DPAD_CENTER, 0);
+            check(selected(leftPane) == 2, "expected 2 selected, got " + selected(leftPane));
+            key(KeyEvent.KEYCODE_BACK, 0);
+            check(selected(leftPane) == 0, "Back left " + selected(leftPane));
+        });
+        step("drag onto a tab", () -> {
+            ui(() -> {
+                rightPane.newTab(new Loc("local", new File(left, "Folder").getPath()));
+                rightPane.select(0);
+                return null;
+            });
+            loaded(rightPane);
+            clear(leftPane);
+            View tabs = (View) field(rightPane, "tabRow");
+            int[] second = center(ui(() -> ((ViewGroup) tabs).getChildAt(1)));
+            drag(item(leftPane, "c.txt"), second, 0);
+            waitFor("moved into the tab's folder", () -> new File(left, "Folder/c.txt").isFile());
+            SystemClock.sleep(800);
+            key(KeyEvent.KEYCODE_Z, CTRL);
+            waitFor("undone", () -> new File(left, "c.txt").isFile());
+            settle();
+            ui(() -> {
+                rightPane.close(1);
+                return null;
+            });
         });
         step("unzip", () -> extract("archive.zip", "archive/dir/deep.txt", null));
         step("unpack a password-protected 7z", () -> {
@@ -521,6 +550,9 @@ public final class Smoke extends Instrumentation {
                 return null;
             });
         }
+        // One failed step shouldn't leave the next looking at the wrong list.
+        if (left != null && Virtual.isVirtual(leftPane.tab().loc)) show(leftPane, left);
+        if (right != null && Virtual.isVirtual(rightPane.tab().loc)) show(rightPane, right);
         SystemClock.sleep(300);
     }
 
@@ -569,7 +601,14 @@ public final class Smoke extends Instrumentation {
     }
 
     private static boolean has(PaneView pane, String name) {
-        return pane.tab().selection.indexOf(name) >= 0;
+        return index(pane, name) >= 0;
+    }
+
+    /** Where an item is listed, going by the name shown. */
+    private static int index(PaneView pane, String name) {
+        List<Entry> items = pane.tab().selection.items();
+        for (int i = 0; i < items.size(); i++) if (items.get(i).title().equals(name)) return i;
+        return -1;
     }
 
     private int selected(PaneView pane) throws Exception {
@@ -633,7 +672,7 @@ public final class Smoke extends Instrumentation {
 
     private int[] item(PaneView pane, String name) throws Exception {
         return ui(() -> {
-            int i = pane.tab().selection.indexOf(name);
+            int i = index(pane, name);
             check(i >= 0, name + " is not listed");
             pane.files.reveal(i);
             return pane.files.screenPoint(i);
@@ -731,8 +770,11 @@ public final class Smoke extends Instrumentation {
 
     private void key(int code, int meta) {
         long down = SystemClock.uptimeMillis();
+        boolean ctrl = (meta & KeyEvent.META_CTRL_ON) != 0;
+        if (ctrl) inject(keyEvent(down, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, meta));
         inject(keyEvent(down, KeyEvent.ACTION_DOWN, code, meta));
         inject(keyEvent(down, KeyEvent.ACTION_UP, code, meta));
+        if (ctrl) inject(keyEvent(down, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0));
         SystemClock.sleep(250);
     }
 
