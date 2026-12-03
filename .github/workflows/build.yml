@@ -48,10 +48,10 @@ jobs:
           path: TVFiles-*.apk
           if-no-files-found: error
           
-    signed:
-      if: startsWith(github.ref, 'refs/tags/v')
-      uses: YOUR-ORG/build-tools/.github/workflows/android-sign.yml@main
-      secrets: inherit
+  signed:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: nozomisuperexpress/build-tools/.github/workflows/android-sign.yml@main
+    secrets: inherit
   
   # Runs beside the APK build, so it never delays the download.
   test:
