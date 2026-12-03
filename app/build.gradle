@@ -22,12 +22,14 @@ android {
     signingConfigs {
         // A key kept in the repository so that every build can update the last one.
         // It is for personal sideloading, not for publishing in a store.
-        sideload {
-            storeFile = file('sideload.keystore')
-            storePassword = 'android'
-            keyAlias = 'sideload'
-            keyPassword = 'android'
-        }
+release {
+    if (System.getenv('KEYSTORE_PATH')) {
+        storeFile file(System.getenv('KEYSTORE_PATH'))
+        storePassword System.getenv('KEYSTORE_PASSWORD')
+        keyAlias System.getenv('KEY_ALIAS')
+        keyPassword System.getenv('KEY_PASSWORD')
+    }
+}
     }
 
     buildTypes {
@@ -38,7 +40,7 @@ android {
             }
         }
         release {
-            signingConfig = signingConfigs.sideload
+            signingConfig System.getenv('KEYSTORE_PATH') ? signingConfigs.release : signingConfigs.debug
             minifyEnabled = false
         }
     }
