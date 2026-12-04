@@ -3,8 +3,12 @@ package app.tvfiles.web;
 import app.tvfiles.core.Conflicts;
 import app.tvfiles.core.Entry;
 import app.tvfiles.core.Json;
+import app.tvfiles.core.Loc;
+import app.tvfiles.core.LocalFs;
 import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Progress;
+import app.tvfiles.core.Sizes;
+import app.tvfiles.core.Usage;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -24,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -59,6 +64,8 @@ public final class WebServer implements Closeable {
                 throws IOException, NeedsPassword;
         /** Files were changed. */
         void changed();
+        /** A small JPEG picture of an image or video file, or null if there is none. */
+        default byte[] thumbnail(String path) throws IOException { return null; }
     }
 
     public interface Work {
@@ -91,6 +98,8 @@ public final class WebServer implements Closeable {
     private final LongSupplier clock;
     private final SharedFiles files;
     private final SecureRandom random = new SecureRandom();
+    private final LocalFs local = new LocalFs();
+    private final Sizes sizes = new Sizes(id -> local);
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(0, 32, 30, TimeUnit.SECONDS,
             new SynchronousQueue<>());
     private final Set<Socket> open = new HashSet<>();
@@ -134,6 +143,7 @@ public final class WebServer implements Closeable {
     @Override public void close() {
         try { socket.close(); } catch (IOException ignored) { }
         workers.shutdown();
+        sizes.close();
         List<Socket> left;
         synchronized (open) { left = new ArrayList<>(open); }
         for (Socket s : left) {
@@ -344,6 +354,15 @@ public final class WebServer implements Closeable {
             case "GET /api/zip":
                 zip(q, r);
                 break;
+            case "GET /api/thumb":
+                thumbnail(q, r);
+                break;
+            case "GET /api/sizes":
+                sizes(q, r);
+                break;
+            case "GET /api/usage":
+                usage(q, r);
+                break;
             case "GET /api/task":
                 r.json(describe(task(q.first("id"))));
                 break;
@@ -371,18 +390,18 @@ public final class WebServer implements Closeable {
             case "/api/folders": {
                 String dir = Json.string(m, "dir", null);
                 for (Object name : strings(m, "names")) files.makeFolders(dir, (String) name);
-                host.changed();
+                changed();
                 r.json(Json.map());
                 break;
             }
             case "/api/mkdir":
                 files.makeFolder(Json.string(m, "dir", null), Json.string(m, "name", null));
-                host.changed();
+                changed();
                 r.json(Json.map());
                 break;
             case "/api/rename":
                 files.rename(Json.string(m, "path", null), Json.string(m, "name", null));
-                host.changed();
+                changed();
                 r.json(Json.map());
                 break;
             case "/api/delete": {
@@ -612,6 +631,73 @@ public final class WebServer implements Closeable {
         }
     }
 
+    private void thumbnail(Request q, Response r) throws IOException {
+        File file = files.item(q.first("path"));
+        byte[] picture = file.isFile() ? host.thumbnail(file.getPath()) : null;
+        if (picture == null) throw new SharedFiles.Refused(404, "No picture for this file");
+        r.send(200, "image/jpeg", picture);
+    }
+
+    /** What the browser can't say: files were changed from here. */
+    private void changed() {
+        sizes.invalidate();
+        host.changed();
+    }
+
+    private static Loc place(File folder) { return new Loc(LocalFs.ID, folder.getPath()); }
+
+    /**
+     * What the folders inside a folder hold, as far as it has been measured. The browser asks
+     * again until done; "fresh" asks for everything to be measured anew.
+     */
+    private void sizes(Request q, Response r) throws IOException {
+        File folder = files.folder(q.first("path"));
+        if ("1".equals(q.first("fresh"))) sizes.invalidate();
+        Loc at = place(folder);
+        List<Loc> wanted = Sizes.folders(at, files.list(folder, "1".equals(q.first("hidden"))));
+        sizes.want(wanted);
+        boolean done = true;
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Loc loc : wanted) {
+            // Asked before reading, so a result arriving in between is only fetched again.
+            done &= sizes.fresh(loc);
+            Usage.Folder f = sizes.get(loc);
+            if (f != null) {
+                out.put(PathUtil.name(loc.path),
+                        Json.map("bytes", f.bytes, "items", f.items(), "unreadable", f.unreadable));
+            }
+        }
+        r.json(Json.map("folders", out, "done", done));
+    }
+
+    /** What a folder or drive is made of, for the storage chart. */
+    private void usage(Request q, Response r) throws IOException {
+        File folder = files.folder(q.first("path"));
+        if ("1".equals(q.first("fresh"))) sizes.invalidate();
+        Loc at = place(folder);
+        if (!sizes.fresh(at)) {
+            sizes.want(Collections.singletonList(at));
+            r.json(Json.map("done", false, "looked", sizes.looked()));
+            return;
+        }
+        Usage.Folder measured = sizes.get(at);
+        String parent = files.parent(folder);
+        long total = parent == null ? folder.getTotalSpace() : -1;
+        long free = parent == null ? folder.getUsableSpace() : -1;
+        List<Object> parts = new ArrayList<>();
+        // Hidden items and the trash take room too, so everything is listed here.
+        for (Usage.Part p : Usage.parts(measured, local.list(folder.getPath()), total, free)) {
+            parts.add(Json.map("name", p.name, "kind", p.kind, "bytes", p.bytes, "items", p.items));
+        }
+        List<Object> types = new ArrayList<>();
+        for (int i = 0; i < Usage.TYPES.length; i++) {
+            if (measured.types[i] > 0) types.add(Json.map("name", Usage.TYPES[i], "bytes", measured.types[i]));
+        }
+        r.json(Json.map("done", true, "path", folder.getPath(), "parent", parent,
+                "bytes", measured.bytes, "items", measured.items(), "unreadable", measured.unreadable,
+                "parts", parts, "types", types));
+    }
+
     // ---- Receiving
 
     private void upload(Request q, Response r) throws IOException {
@@ -633,7 +719,7 @@ public final class WebServer implements Closeable {
         try {
             String saved = files.receive(q.first("dir"), q.first("name"), q.body, q.body.left(), modified,
                     choice(q.first("conflict")));
-            if (saved != null) host.changed();
+            if (saved != null) changed();
             r.json(Json.map("saved", saved));
         } finally {
             transfers.decrementAndGet();
@@ -672,8 +758,9 @@ public final class WebServer implements Closeable {
                 t.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 throw e;
             } finally {
+                // Sizes are out of date before the browser hears that the job is over.
+                changed();
                 t.finished = true;
-                host.changed();
             }
         });
         if (t.progress == null) t.progress = cancel;

@@ -500,6 +500,47 @@ public class WebServerTest {
         assertEquals(404, post("/api/cancel", Json.map("id", "nope")).status);
     }
 
+    private Map<String, Object> measured(String target) throws Exception {
+        for (int i = 0; ; i++) {
+            Reply r = get(target);
+            assertEquals(r.text(), 200, r.status);
+            if (Boolean.TRUE.equals(r.json().get("done"))) return r.json();
+            assertTrue("never finished", i < 500);
+            Thread.sleep(10);
+        }
+    }
+
+    @Test public void folderSizesAndTheStorageChart() throws Exception {
+        write(new File(drive, "roms/snes/a.sfc"), "12345");
+        write(new File(drive, "roms/b.sfc"), "123");
+        write(new File(drive, "top.txt"), "1");
+        assertEquals(401, get("/api/sizes?path=" + q(drive)).status);
+        assertEquals(401, get("/api/usage?path=" + q(drive)).status);
+        assertEquals(401, get("/api/thumb?path=" + q(drive + "/top.txt")).status);
+        signIn();
+        Map<String, Object> sizes = measured("/api/sizes?path=" + q(drive));
+        Map<String, Object> roms = Json.object(Json.object(sizes.get("folders")).get("roms"));
+        assertEquals(8, ((Number) roms.get("bytes")).intValue());
+        assertEquals(3, ((Number) roms.get("items")).intValue());
+
+        Map<String, Object> usage = measured("/api/usage?path=" + q(drive));
+        assertEquals(9, ((Number) usage.get("bytes")).intValue());
+        assertNull(usage.get("parent"));
+        List<?> parts = (List<?>) usage.get("parts");
+        assertEquals("roms", Json.object(parts.get(0)).get("name"));
+        assertEquals("free", Json.object(parts.get(parts.size() - 1)).get("kind"));
+
+        // A change made from the browser is measured again.
+        assertEquals(200, upload(drive, "roms/c.sfc", "1234", "keep").status);
+        assertEquals(12, ((Number) measured("/api/usage?path=" + q(drive + "/roms")).get("bytes")).intValue());
+
+        for (String target : new String[] {"/api/sizes", "/api/usage", "/api/thumb"}) {
+            assertEquals(target, 403, get(target + "?path=" + q(outside)).status);
+        }
+        // This host makes no pictures.
+        assertEquals(404, get("/api/thumb?path=" + q(drive + "/top.txt")).status);
+    }
+
     @Test public void signingOut() throws IOException {
         signIn();
         assertEquals(200, get("/api/roots").status);

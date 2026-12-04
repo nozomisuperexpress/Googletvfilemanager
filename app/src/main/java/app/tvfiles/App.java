@@ -5,6 +5,7 @@ import android.app.Application;
 import android.content.Intent;
 import android.os.Bundle;
 import app.tvfiles.core.Loc;
+import app.tvfiles.core.Sizes;
 import app.tvfiles.core.Undo;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,6 +17,7 @@ public final class App extends Application {
     private Jobs jobs;
     private LocalShare share;
     private WebShare web;
+    private Sizes sizes;
     private final Undo undo = new Undo();
     private volatile int undoOffers;
     private List<Loc> clipboard = new ArrayList<>();
@@ -28,6 +30,8 @@ public final class App extends Application {
     public Jobs jobs() { return jobs; }
     public LocalShare share() { return share; }
     public WebShare web() { return web; }
+    /** Measured folder sizes. */
+    public Sizes sizes() { return sizes; }
     public boolean visible() { return started > 0; }
 
     public Undo undo() { return undo; }
@@ -38,6 +42,7 @@ public final class App extends Application {
     public void quit() {
         for (Jobs.Job job : jobs.active()) job.cancel();
         web.stop();
+        sizes.stop();
         share.shutdown();
         places.forgetAll();
         stopService(new Intent(this, TransferService.class));
@@ -65,6 +70,7 @@ public final class App extends Application {
         jobs = new Jobs(this);
         share = new LocalShare(this);
         web = new WebShare(this);
+        sizes = new Sizes(places::fs);
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             @Override public void onActivityStarted(Activity a) {
                 share.resume();

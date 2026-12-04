@@ -1,13 +1,19 @@
 package app.tvfiles;
 
+import android.graphics.Bitmap;
+import android.media.ThumbnailUtils;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.LruCache;
+import android.util.Size;
 import app.tvfiles.archive.Extractor;
 import app.tvfiles.core.Conflicts;
+import app.tvfiles.core.Format;
 import app.tvfiles.core.LocalFs;
 import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Progress;
+import app.tvfiles.core.Usage;
 import app.tvfiles.localsend.Discovery;
 import app.tvfiles.web.WebServer;
 import java.io.ByteArrayOutputStream;
@@ -18,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 
 /**
@@ -110,6 +117,39 @@ public final class WebShare implements WebServer.Host {
             while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
             return out.toByteArray();
         }
+    }
+
+    /** Recently made thumbnails, so scrolling back doesn't decode the pictures again. */
+    private final LruCache<String, byte[]> thumbnails = new LruCache<String, byte[]>(8 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, byte[] value) { return value.length + 1; }
+    };
+    /** Decoding takes much memory, and a browser asks for many at once. */
+    private final Semaphore decoding = new Semaphore(2);
+
+    @Override public byte[] thumbnail(String path) throws IOException {
+        File file = new File(path);
+        boolean video = Usage.type(file.getName()) == 0;
+        if (!video && !Format.isImage(file.getName())) return null;
+        String key = path + "\n" + file.length() + "\n" + file.lastModified();
+        byte[] made = thumbnails.get(key);
+        if (made != null) return made.length == 0 ? null : made;
+        decoding.acquireUninterruptibly();
+        try {
+            Size size = new Size(256, 256);
+            Bitmap picture = video ? ThumbnailUtils.createVideoThumbnail(file, size, null)
+                    : ThumbnailUtils.createImageThumbnail(file, size, null);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            picture.compress(Bitmap.CompressFormat.JPEG, 80, out);
+            picture.recycle();
+            made = out.toByteArray();
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            // Remembered as having none; the page shows an icon.
+            made = new byte[0];
+        } finally {
+            decoding.release();
+        }
+        thumbnails.put(key, made);
+        return made.length == 0 ? null : made;
     }
 
     @Override public Progress start(String title, WebServer.Work work) {

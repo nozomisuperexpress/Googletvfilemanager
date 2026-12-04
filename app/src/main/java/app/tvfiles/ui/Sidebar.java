@@ -93,7 +93,8 @@ final class Sidebar extends ScrollView {
 
     private String current() {
         StringBuilder b = new StringBuilder();
-        b.append(App.get().settings().sidebarNarrow()).append(App.get().web().on());
+        b.append(App.get().settings().sidebarNarrow()).append(App.get().web().on())
+                .append(App.get().settings().folderSizes());
         for (Places.Volume v : volumes) b.append('\n').append(v.path).append(v.name);
         for (Settings.Share s : App.get().settings().shares()) b.append('\n').append(s.id).append(s.label());
         for (Device d : App.get().share().peers()) b.append('\n').append(d.fingerprint).append(d.alias);
@@ -135,6 +136,13 @@ final class Sidebar extends ScrollView {
                     () -> placeMenu(root, v.name, null));
             targets.add(new Target(root, null, row));
         }
+        row(R.drawable.ic_chart, "Storage usage", null,
+                () -> StorageScreen.open(host, App.get().places().home()), null);
+        boolean sized = App.get().settings().folderSizes();
+        row(R.drawable.ic_info, sized ? "Folder sizes: on" : "Folder sizes", null, () -> {
+            host.toggleFolderSizes();
+            rebuild();
+        }, null).setActivated(sized);
 
         appRows(narrow);
 
@@ -243,6 +251,7 @@ final class Sidebar extends ScrollView {
         MenuList m = new MenuList();
         m.add(R.drawable.ic_open, "Open", () -> go(loc)).bold();
         m.add(R.drawable.ic_tab_new, "Open in new tab", () -> pane.newTab(loc));
+        m.add(R.drawable.ic_chart, "Storage breakdown", () -> StorageScreen.open(host, loc));
         if (!host.single()) {
             m.add(R.drawable.ic_copy_other, "Open in other pane", () -> host.other(pane).navigate(loc, null));
         }

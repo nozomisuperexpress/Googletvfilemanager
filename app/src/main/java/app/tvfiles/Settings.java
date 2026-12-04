@@ -49,6 +49,10 @@ public final class Settings {
     public boolean showHidden() { return prefs.getBoolean("hidden", false); }
     public void setShowHidden(boolean v) { prefs.edit().putBoolean("hidden", v).apply(); }
 
+    /** Whether folders show how much they hold. */
+    public boolean folderSizes() { return prefs.getBoolean("sizes", false); }
+    public void setFolderSizes(boolean v) { prefs.edit().putBoolean("sizes", v).apply(); }
+
     /** How long OK must be held to open the actions menu. */
     public int holdMillis() { return prefs.getInt("hold", 2000); }
     public void setHoldMillis(int v) { prefs.edit().putInt("hold", v).apply(); }

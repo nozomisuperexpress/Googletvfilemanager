@@ -1,6 +1,7 @@
 package app.tvfiles.core;
 
 import java.util.Comparator;
+import java.util.function.ToLongFunction;
 
 public final class Sorter {
     public enum Key { NAME, SIZE, DATE, TYPE }
@@ -9,10 +10,15 @@ public final class Sorter {
 
     /** Folders always come first; the direction applies within each group. */
     public static Comparator<Entry> comparator(Key key, boolean ascending) {
+        return comparator(key, ascending, e -> e.size);
+    }
+
+    /** As above, with sizes from elsewhere, such as measured folder sizes. */
+    public static Comparator<Entry> comparator(Key key, boolean ascending, ToLongFunction<Entry> size) {
         Comparator<Entry> byName = (a, b) -> natural(a.title(), b.title());
         Comparator<Entry> c;
         switch (key) {
-            case SIZE: c = Comparator.<Entry>comparingLong(e -> e.size).thenComparing(byName); break;
+            case SIZE: c = Comparator.<Entry>comparingLong(size).thenComparing(byName); break;
             case DATE: c = Comparator.<Entry>comparingLong(e -> e.modified).thenComparing(byName); break;
             case TYPE: c = Comparator.<Entry, String>comparing(e -> e.dir ? "" : PathUtil.extension(e.title()))
                     .thenComparing(byName); break;

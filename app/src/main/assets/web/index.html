@@ -44,6 +44,23 @@
     <button data-do="rename" title="F2">Rename</button>
     <button data-do="extract">Extract</button>
     <button data-do="delete" class="danger" title="Delete. Shift+Delete removes permanently">Delete</button>
+    <span class="grow"></span>
+    <label class="check" title="Show what each folder holds"><input type="checkbox" id="folderSizes"> Folder sizes</label>
+    <button type="button" id="storageButton" title="What is using the room">Storage chart</button>
+    <span class="sep"></span>
+    <button type="button" id="detailsButton" aria-pressed="true">Details</button>
+    <button type="button" id="iconsButton" aria-pressed="false">Icons</button>
+    <select id="iconSize" aria-label="Icon size" class="hidden">
+      <option value="110">Small</option>
+      <option value="160" selected>Medium</option>
+      <option value="230">Large</option>
+    </select>
+    <select id="sortBy" aria-label="Sort by" class="hidden">
+      <option value="name">Name</option>
+      <option value="size">Largest first</option>
+      <option value="type">Type</option>
+      <option value="modified">Newest first</option>
+    </select>
   </div>
 
   <div id="middle">
@@ -85,6 +102,24 @@
   <div class="picture"><img id="viewerImage" alt=""></div>
 </div>
 <div id="dropHint" class="hidden"></div>
+<div id="storage" class="hidden" role="dialog" aria-label="Storage chart">
+  <div class="bar">
+    <strong id="storageTitle" class="grow"></strong>
+    <button type="button" id="storageUp">Up</button>
+    <button type="button" id="storageMode">By type</button>
+    <button type="button" id="storageAgain">Measure again</button>
+    <button type="button" id="storageShow">Show in files</button>
+    <button type="button" id="storageClose">Close</button>
+  </div>
+  <div class="body">
+    <div class="chart">
+      <svg id="ring" viewBox="0 0 200 200"></svg>
+      <div class="middle"><strong id="ringTotal"></strong><span id="ringCaption"></span></div>
+    </div>
+    <div id="parts"></div>
+  </div>
+  <footer id="storageNote"></footer>
+</div>
 
 <input type="file" id="pickFiles" multiple class="hidden">
 <input type="file" id="pickFolder" webkitdirectory class="hidden">

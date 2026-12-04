@@ -21,6 +21,7 @@ import app.tvfiles.core.Format;
 import app.tvfiles.core.Layout;
 import app.tvfiles.core.Loc;
 import app.tvfiles.core.Selection;
+import app.tvfiles.core.Usage;
 import app.tvfiles.core.Virtual;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -128,8 +129,10 @@ final class FileView extends View {
         int width = Math.max(1, getWidth());
         if (t.grid) {
             int icon = dp(t.iconDp);
-            int label = Math.round(sp(18));
-            layout = Layout.grid(width, Math.max(icon + dp(16), dp(88)), icon + label + dp(12), dp(6), count);
+            int label = Math.round(sp(18)) + sizeLine();
+            // The line of sizes needs wider cells.
+            layout = Layout.grid(width, Math.max(icon + dp(16), dp(sizeLine() > 0 ? 124 : 88)),
+                    icon + label + dp(12), dp(6), count);
         } else {
             layout = Layout.list(width, Math.max(dp(28), rowIcon() + dp(8)), count);
         }
@@ -139,6 +142,11 @@ final class FileView extends View {
         hover = -1;
         pane.placeEditor();
         invalidate();
+    }
+
+    /** The height under each name in icon view for its size, or 0 while sizes are off. */
+    private int sizeLine() {
+        return App.get().settings().folderSizes() ? Math.round(sp(14)) : 0;
     }
 
     void reveal(int index) {
@@ -156,7 +164,7 @@ final class FileView extends View {
         int left = layout.left(i);
         int top = layout.top(i) - tab().scroll;
         if (tab().grid) {
-            int bottom = top + layout.cellHeight;
+            int bottom = top + layout.cellHeight - sizeLine();
             return new Rect(left, bottom - dp(26), left + layout.cellWidth, bottom);
         }
         Columns c = columns();
@@ -337,7 +345,16 @@ final class FileView extends View {
             String label = TextUtils.ellipsize(e.title(), name, layout.cellWidth - dp(8),
                     TextUtils.TruncateAt.MIDDLE).toString();
             canvas.drawText(label, left + (layout.cellWidth - name.measureText(label)) / 2,
-                    top + layout.cellHeight - dp(7), name);
+                    top + layout.cellHeight - dp(7) - sizeLine(), name);
+            if (sizeLine() > 0) {
+                Usage.Folder f = PaneView.measured(tab(), e);
+                String size = !e.dir ? Format.size(e.size) : e.link ? "Link"
+                        : f == null ? "Measuring…" : Format.folder(f);
+                size = TextUtils.ellipsize(size, detail, layout.cellWidth - dp(4),
+                        TextUtils.TruncateAt.START).toString();
+                canvas.drawText(size, left + (layout.cellWidth - detail.measureText(size)) / 2,
+                        top + layout.cellHeight - dp(6), detail);
+            }
             if (mark != null) tag(canvas, mark, left, top);
             if (selected || i == hover) {
                 checkbox(getContext(), canvas, fill, left + dp(12), top + dp(12), selected ? CHECKED : EMPTY);
@@ -350,8 +367,11 @@ final class FileView extends View {
             float baseline = top + layout.cellHeight / 2f - (name.ascent() + name.descent()) / 2;
             int nameX = c.check + icon + dp(6);
             column(canvas, e.title(), name, nameX, c.size - nameX - dp(6), baseline, TextUtils.TruncateAt.MIDDLE);
-            column(canvas, e.dir ? "" : Format.size(e.size), detail, c.size, c.type - c.size - dp(6), baseline,
-                    TextUtils.TruncateAt.END);
+            Usage.Folder f = PaneView.measured(tab(), e);
+            String size = !e.dir ? Format.size(e.size) : f != null
+                    ? Format.size(f.bytes) + (f.unreadable > 0 ? "+" : "")
+                    : sizeLine() > 0 && !e.link ? "…" : "";
+            column(canvas, size, detail, c.size, c.type - c.size - dp(6), baseline, TextUtils.TruncateAt.END);
             if (mark != null) {
                 if (mark != Compare.State.SAME) {
                     fill.setColor(markColor(mark));
@@ -364,7 +384,8 @@ final class FileView extends View {
                         TextUtils.TruncateAt.END);
                 detail.setColor(plain);
             } else {
-                column(canvas, c.places ? (e.note == null ? "" : e.note) : Format.type(e), detail, c.type,
+                column(canvas, c.places ? (e.note == null ? "" : e.note)
+                                : f != null ? Format.items(f.items()) : Format.type(e), detail, c.type,
                         c.date - c.type - dp(6), baseline,
                         c.places ? TextUtils.TruncateAt.START : TextUtils.TruncateAt.END);
             }

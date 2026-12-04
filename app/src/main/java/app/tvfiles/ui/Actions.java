@@ -229,6 +229,9 @@ final class Actions {
                 .enabled(one);
         if (!trashList) open.bold();
         if (one && first.dir) m.add(R.drawable.ic_tab_new, "Open in new tab", () -> pane.newTab(items.get(0)));
+        if (one && first.dir && !inTrash) {
+            m.add(R.drawable.ic_chart, "Storage breakdown", () -> StorageScreen.open(host, items.get(0)));
+        }
         if (Virtual.isSearch(folder)) {
             m.add(R.drawable.ic_folder, "Open file location", () -> {
                 Loc at = items.get(0);
@@ -342,7 +345,11 @@ final class Actions {
         }
         m.sub(R.drawable.ic_grid, "View", viewChoices(pane));
         m.sub(R.drawable.ic_sort, "Sort by", sortChoices(pane));
-        m.add(R.drawable.ic_refresh, "Refresh", pane::reload).shortcut("F5");
+        m.add(R.drawable.ic_refresh, "Refresh", () -> {
+            app().sizes().invalidate();
+            pane.reload();
+        }).shortcut("F5");
+        m.add(R.drawable.ic_chart, "Storage breakdown", () -> StorageScreen.open(host, folder)).enabled(real);
         m.divider();
         m.add(R.drawable.ic_paste, "Paste", () -> pasteInto(folder)).shortcut("Ctrl+V").enabled(canPaste(folder));
         m.add(R.drawable.ic_new_folder, "New folder", () -> newFolder(pane, popup))
@@ -377,6 +384,8 @@ final class Actions {
         m.add(R.drawable.ic_zoom_out, "Smaller icons", () -> pane.resize(-1));
         m.divider();
         m.add(settings().showHidden() ? "Hide hidden files" : "Show hidden files", this::toggleHidden);
+        m.add(R.drawable.ic_chart, "Folder sizes and item counts" + (settings().folderSizes() ? "  ✓" : ""),
+                host::toggleFolderSizes);
         return m;
     }
 

@@ -19,6 +19,16 @@ public final class Format {
         return String.format(Locale.US, v < 10 ? "%.1f %s" : "%.0f %s", v, units[u]);
     }
 
+    /** "1 item" or "1,234 items". */
+    public static String items(long count) {
+        return String.format(Locale.US, "%,d %s", count, count == 1 ? "item" : "items");
+    }
+
+    /** What a measured folder holds, such as "1,234 items · 2.3 GB"; a "+" if some couldn't be read. */
+    public static String folder(Usage.Folder f) {
+        return items(f.items()) + " · " + size(f.bytes) + (f.unreadable > 0 ? "+" : "");
+    }
+
     private static final ThreadLocal<SimpleDateFormat> DATE =
             ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US));
 

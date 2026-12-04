@@ -1,6 +1,7 @@
 package app.tvfiles.ui;
 
 import android.content.Context;
+import app.tvfiles.App;
 import app.tvfiles.core.Virtual;
 
 /** Where the columns of the details view start, shared by the headings and the rows. */
@@ -27,6 +28,8 @@ final class Columns {
         float size = Ui.dp(c, t.widths[Tab.SIZE]);
         float type = Ui.dp(c, t.widths[places ? Tab.PLACE : Tab.TYPE]);
         float date = Ui.dp(c, t.widths[Tab.DATE]);
+        // Item counts, such as "1,234 items", need more than a type does.
+        if (!places && App.get().settings().folderSizes()) type = Math.max(type, Ui.dp(c, 78));
         // In a narrow pane the other columns shrink to leave room for names.
         float room = width - check - Ui.dp(c, NAME_MIN_DP);
         float sum = size + type + date;

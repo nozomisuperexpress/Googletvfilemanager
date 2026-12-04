@@ -4,6 +4,8 @@
   const DRAG = 'application/x-tvfiles';
   const ARCHIVE = /\.(zip|7z|7z\.001)$/i;
   const PICTURE = /\.(jpe?g|png|gif|webp|bmp)$/i;
+  // Files the TV can make a small picture of.
+  const THUMBNAIL = /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|mp4|mkv|avi|mov|webm|ts|m4v|mpe?g|wmv|m2ts)$/i;
   const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
   let roots = [];
@@ -20,6 +22,9 @@
   let clipboard = null;      // { paths, move }
   let dragged = null;        // Paths being dragged within the page.
   let listing = 0;           // Only the newest request is shown.
+  let measured = new Map();  // Folder name to { bytes, items, unreadable }.
+  let measuring = 0;         // Only the newest measurement is followed.
+  let icons = false;         // Icon view rather than details.
 
   // ---- Talking to the TV
 
@@ -71,6 +76,11 @@
     const ext = extension(e.name);
     return ext ? ext.toUpperCase() + ' file' : 'File';
   }
+
+  const items = n => n.toLocaleString() + (n === 1 ? ' item' : ' items');
+
+  /** An item's size, counting what is inside a measured folder. */
+  const weight = e => e.dir && measured.has(e.name) ? measured.get(e.name).bytes : e.size;
 
   function count(paths) {
     return paths.length === 1 ? '"' + baseName(paths[0]) + '"' : paths.length + ' items';
@@ -194,6 +204,7 @@
     closeDialog(null);
     closeMenu();
     closeViewer();
+    closeStorage();
     $('app').classList.add('hidden');
     $('login').classList.remove('hidden');
     $('pin').value = '';
@@ -308,12 +319,13 @@
   window.addEventListener('hashchange', () => {
     if ($('app').classList.contains('hidden')) return;
     closeViewer();
+    closeStorage();
     const target = fromAddress();
     if (target && target !== heading) open(target);
   });
 
   /** Shows a folder, keeping the selection when it is the one already shown. */
-  async function open(target, select) {
+  async function open(target, select, fresh) {
     if (!target) {
       entries = [];
       draw();
@@ -344,6 +356,7 @@
     entries = data.entries;
     if (fromAddress() !== path) history.replaceState(null, '', '#' + q(path));
     if (!same) {
+      measured = new Map();
       chosen.clear();
       cursor = anchor = null;
       $('filter').value = '';
@@ -357,13 +370,70 @@
     drawCrumbs();
     draw();
     if (select) reveal();
+    measure(fresh);
   }
 
   /** Loads again, without overriding a folder that is still on its way. */
-  function refresh() {
+  function refresh(fresh) {
     if (!heading) return;
     loadRoots().catch(complain);
-    return open(heading);
+    return open(heading, undefined, fresh);
+  }
+
+  /** Fills in what the folders shown hold, asking the TV until it has measured them all. */
+  async function measure(fresh) {
+    const mine = ++measuring;
+    if (!$('folderSizes').checked || path === null) return;
+    const at = path;
+    const url = '/api/sizes?path=' + q(at) + ($('showHidden').checked ? '&hidden=1' : '');
+    for (let first = true; ; first = false) {
+      let data;
+      try {
+        data = await api(url + (first && fresh ? '&fresh=1' : ''));
+      } catch (e) {
+        if (mine === measuring) complain(e);
+        return;
+      }
+      if (mine !== measuring || at !== path) return;
+      measured = new Map(Object.entries(data.folders));
+      // Sorting by size waits for the last result, so that things don't keep moving about.
+      if (data.done && sort.key === 'size') draw();
+      else {
+        for (const tr of $('rows').children) detail(tr);
+        mark();
+      }
+      if (data.done) return;
+      await wait(700);
+    }
+  }
+
+  /** Writes what is known about an item's size into its row. */
+  function detail(tr) {
+    const e = view.find(x => x.name === tr.dataset.name);
+    if (!e) return;
+    const sizing = $('folderSizes').checked;
+    const m = e.dir && sizing ? measured.get(e.name) : null;
+    const room = m ? size(m.bytes) + (m.unreadable ? '+' : '') : '';
+    tr.children[2].textContent = !e.dir ? size(e.size) : m ? room : sizing ? '…' : '';
+    tr.children[3].textContent = m ? items(m.items) : kind(e);
+    tr.querySelector('.under').textContent = !e.dir ? size(e.size)
+      : m ? items(m.items) + ' · ' + room : sizing ? 'Measuring…' : 'Folder';
+  }
+
+  /** Gives a row its thumbnail, which the browser fetches once it scrolls near. */
+  function thumbnail(tr) {
+    const holder = tr.querySelector('.picture');
+    const name = tr.dataset.name;
+    if (!icons || holder.dataset.tried || tr.dataset.folder || !THUMBNAIL.test(name)) return;
+    holder.dataset.tried = '1';
+    const img = element('img', { loading: 'lazy', alt: '', draggable: false, className: 'hidden' });
+    const fallback = holder.firstChild;
+    img.onload = () => fallback.remove();
+    img.onerror = () => img.remove();
+    img.src = '/api/thumb?path=' + q(join(path, name));
+    // A lazy picture that isn't displayed would never load.
+    img.classList.remove('hidden');
+    holder.append(img);
   }
 
   function draw() {
@@ -373,7 +443,7 @@
     view.sort((a, b) => {
       if (a.dir !== b.dir) return a.dir ? -1 : 1;
       let d = 0;
-      if (sort.key === 'size') d = a.size - b.size;
+      if (sort.key === 'size') d = weight(a) - weight(b);
       else if (sort.key === 'modified') d = a.modified - b.modified;
       else if (sort.key === 'type') d = names.compare(kind(a), kind(b));
       return (d || names.compare(a.name, b.name)) * way;
@@ -397,6 +467,11 @@
       th.classList.toggle('sorted', th.dataset.sort === sort.key);
       th.classList.toggle('down', sort.down);
     }
+    $('sortBy').value = sort.key;
+    for (const tr of $('rows').children) {
+      detail(tr);
+      thumbnail(tr);
+    }
     mark();
   }
 
@@ -405,9 +480,12 @@
     tick.setAttribute('aria-label', 'Select ' + e.name);
     const tr = element('tr', { draggable: true, title: e.name },
       element('td', { className: 'tick' }, tick),
-      element('td', { className: 'name' }, icon(e), e.name),
-      element('td', { className: 'right dim', textContent: e.dir ? '' : size(e.size) }),
-      element('td', { className: 'dim', textContent: kind(e) }),
+      element('td', { className: 'name' }, icon(e),
+        element('span', { className: 'picture' }, icon(e)),
+        element('span', { className: 'label', textContent: e.name }),
+        element('span', { className: 'under' })),
+      element('td', { className: 'right dim' }),
+      element('td', { className: 'dim' }),
       element('td', { className: 'dim', textContent: e.modified > 0 ? new Date(e.modified).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '' }));
     tr.dataset.name = e.name;
     if (e.dir) tr.dataset.folder = join(path, e.name);
@@ -430,11 +508,15 @@
     let text = view.length + (view.length === 1 ? ' item' : ' items');
     if (picked.length) {
       text += ', ' + picked.length + ' selected';
-      if (picked.every(e => !e.dir)) text += ' (' + size(picked.reduce((n, e) => n + e.size, 0)) + ')';
+      if (picked.every(e => !e.dir || measured.has(e.name))) {
+        text += ' (' + size(picked.reduce((n, e) => n + weight(e), 0)) + ')';
+      }
+    } else if ($('folderSizes').checked && view.length && view.every(e => !e.dir || measured.has(e.name))) {
+      text += ', ' + size(view.reduce((n, e) => n + weight(e), 0));
     }
     if (free >= 0) text += '  •  ' + size(free) + ' free';
     $('status').textContent = text;
-    for (const b of $('toolbar').querySelectorAll('button')) b.disabled = !actions[b.dataset.do].can();
+    for (const b of $('toolbar').querySelectorAll('button[data-do]')) b.disabled = !actions[b.dataset.do].can();
   }
 
   const selection = () => view.filter(e => chosen.has(e.name));
@@ -450,12 +532,66 @@
     if (!tr) return;
     const box = $('scroll');
     const head = box.querySelector('thead').offsetHeight;
-    const top = tr.offsetTop;
-    if (top - head < box.scrollTop) box.scrollTop = top - head;
-    else if (top + tr.offsetHeight > box.scrollTop + box.clientHeight) {
-      box.scrollTop = top + tr.offsetHeight - box.clientHeight;
-    }
+    const frame = box.getBoundingClientRect();
+    const at = tr.getBoundingClientRect();
+    if (at.top < frame.top + head) box.scrollTop -= frame.top + head - at.top;
+    else if (at.bottom > frame.top + box.clientHeight) box.scrollTop += at.bottom - frame.top - box.clientHeight;
   }
+
+  /** How many items make a line: one in details view. */
+  function across() {
+    const all = $('rows').children;
+    if (!icons || !all.length) return 1;
+    let n = 1;
+    while (n < all.length && all[n].offsetTop === all[0].offsetTop) n++;
+    return n;
+  }
+
+  // ---- Views
+
+  function remember(key, value) {
+    try { localStorage.setItem('tvfiles.' + key, value); } catch (e) { /* Not kept, then. */ }
+  }
+
+  function recall(key) {
+    try { return localStorage.getItem('tvfiles.' + key); } catch (e) { return null; }
+  }
+
+  function setView(grid) {
+    icons = grid;
+    remember('view', grid ? 'icons' : 'details');
+    document.querySelector('#scroll table').classList.toggle('icons', grid);
+    $('detailsButton').setAttribute('aria-pressed', !grid);
+    $('iconsButton').setAttribute('aria-pressed', grid);
+    $('iconSize').classList.toggle('hidden', !grid);
+    $('sortBy').classList.toggle('hidden', !grid);
+    for (const tr of $('rows').children) thumbnail(tr);
+    reveal();
+  }
+
+  function setIconSize(pixels) {
+    $('iconSize').value = pixels;
+    if (!$('iconSize').value) $('iconSize').value = '160';
+    remember('icon', $('iconSize').value);
+    document.querySelector('#scroll table').style.setProperty('--cell', $('iconSize').value + 'px');
+  }
+
+  $('detailsButton').onclick = () => setView(false);
+  $('iconsButton').onclick = () => setView(true);
+  $('iconSize').onchange = () => setIconSize($('iconSize').value);
+  $('sortBy').onchange = () => {
+    const key = $('sortBy').value;
+    sort = { key, down: key === 'size' || key === 'modified' };
+    draw();
+  };
+  $('folderSizes').onchange = () => {
+    remember('sizes', $('folderSizes').checked ? '1' : '');
+    draw();
+    measure(false);
+  };
+  setIconSize(recall('icon') || '160');
+  $('folderSizes').checked = recall('sizes') === '1';
+  icons = recall('view') === 'icons';
 
   function range(from, to) {
     const a = view.findIndex(e => e.name === from);
@@ -523,6 +659,15 @@
   $('showHidden').onchange = () => open(heading);
 
   // ---- Downloading
+
+  /** Downloads one thing that need not be in the folder shown. */
+  function download(where, p) {
+    const a = element('a', { href: (p.kind === 'folder' ? '/api/zip?path=' : '/api/download?path=') + q(where), download: '' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    toast('Downloading ' + (p.kind === 'folder' ? 'a ZIP of ' : '') + p.name);
+  }
 
   function save(paths) {
     if (!paths.length) return;
@@ -602,6 +747,7 @@
         else if (t.error) shown.finish(t.error, !cancelled && t.error !== 'Cancelled');
         else shown.finish(t.summary || 'Done');
         refresh();
+        if (storageOpen()) chart(chartFolder);
         return t;
       }
       shown.progress(t.done, t.total, t.started ? t.current || 'Working…' : 'Waiting for the TV to finish other work…');
@@ -849,8 +995,8 @@
     }
   }
 
-  async function remove(permanent) {
-    const paths = selectedPaths();
+  async function remove(permanent, paths) {
+    paths = paths || selectedPaths();
     if (!paths.length) return;
     if (permanent) {
       const answer = await ask({
@@ -950,7 +1096,7 @@
 
   const actions = {
     up: { run: () => parent && go(parent), can: () => !!parent },
-    refresh: { run: refresh, can: always },
+    refresh: { run: () => refresh(true), can: always },
     newFolder: { run: () => newFolder(path), can: always },
     uploadFiles: { run: () => choose($('pickFiles'), path), can: always },
     uploadFolder: { run: () => choose($('pickFolder'), path), can: always },
@@ -964,9 +1110,217 @@
   };
 
   $('toolbar').addEventListener('click', event => {
-    const b = event.target.closest('button');
+    const b = event.target.closest('button[data-do]');
     if (b && actions[b.dataset.do].can()) actions[b.dataset.do].run();
   });
+
+  // ---- Storage chart
+
+  const COLOURS = ['#4c8dff', '#63d68a', '#f2c55c', '#e07bd0', '#4fd0d6',
+    '#f08a4b', '#a48bff', '#c7d85a', '#ef6f7a', '#8fb8e8'];
+  const SPECIAL = { trash: '#e5483c', system: '#5a6274', free: '#2c323f' };
+  const MOST_PARTS = 200;
+
+  let chartFolder = null;
+  let chartData = null;
+  let chartTypes = false;
+  let charting = 0;          // Only the newest measurement is shown.
+
+  const storageOpen = () => !$('storage').classList.contains('hidden');
+
+  function closeStorage() {
+    charting++;
+    $('storage').classList.add('hidden');
+  }
+
+  /** Shows what a folder or drive is made of, once the TV has measured it. */
+  async function chart(folder, fresh) {
+    const mine = ++charting;
+    const again = folder === chartFolder && chartData;
+    chartFolder = folder;
+    $('storage').classList.remove('hidden');
+    $('storageTitle').textContent = rootOf(folder) && rootOf(folder).path === folder
+      ? folderName(folder) : folder;
+    $('storageUp').disabled = !rootOf(folder) || rootOf(folder).path === folder;
+    if (!again) {
+      chartData = null;
+      drawChart();
+    }
+    for (let first = true; ; first = false) {
+      let data;
+      try {
+        data = await api('/api/usage?path=' + q(folder) + (first && fresh ? '&fresh=1' : ''));
+      } catch (e) {
+        if (mine !== charting) return;
+        $('storageNote').textContent = e.message;
+        return;
+      }
+      if (mine !== charting) return;
+      if (data.done) {
+        chartData = data;
+        drawChart();
+        return;
+      }
+      $('storageNote').textContent = 'Measuring… ' + items(data.looked) + ' looked at';
+      await wait(600);
+    }
+  }
+
+  /** A circle, or part of one: the share between two fractions of a turn. */
+  function arc(from, share, colour) {
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    const round = 2 * Math.PI * 80;
+    c.setAttribute('cx', 100);
+    c.setAttribute('cy', 100);
+    c.setAttribute('r', 80);
+    c.setAttribute('stroke', colour);
+    c.setAttribute('stroke-dasharray', Math.max(0.5, share * round - (share > 0.01 ? 1 : 0)) + ' ' + round);
+    c.setAttribute('transform', 'rotate(' + (from * 360 - 90) + ' 100 100)');
+    return c;
+  }
+
+  function dot(colour) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 14 14');
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', 7);
+    c.setAttribute('cy', 7);
+    c.setAttribute('r', 6);
+    c.setAttribute('fill', colour);
+    c.setAttribute('stroke', '#9aa2ae');
+    c.setAttribute('stroke-width', colour === SPECIAL.free ? 1 : 0);
+    svg.append(c);
+    return svg;
+  }
+
+  function drawChart() {
+    const data = chartData;
+    $('ring').replaceChildren();
+    $('parts').replaceChildren();
+    $('storageMode').textContent = chartTypes ? 'By folder' : 'By type';
+    $('ringTotal').textContent = data ? size(data.bytes) : '…';
+    $('ringCaption').textContent = data ? items(data.items) : 'Measuring';
+    if (!data) {
+      $('storageNote').textContent = 'Measuring…';
+      return;
+    }
+    const whole = data.parts.filter(p => p.kind === 'system' || p.kind === 'free');
+    const rows = chartTypes
+      ? data.types.map(t => ({ name: t.name, kind: 'type', bytes: t.bytes })).sort((a, b) => b.bytes - a.bytes).concat(whole)
+      : data.parts;
+    const sum = rows.reduce((n, p) => n + p.bytes, 0);
+    const slices = [];
+    let ordinary = 0;
+    let smaller = 0;
+    let hidden = 0;
+    for (const p of rows) {
+      const special = SPECIAL[p.kind];
+      const colour = special || COLOURS[ordinary] || '#7a8294';
+      let row = null;
+      if (special || ordinary < MOST_PARTS) row = partRow(p, colour, sum);
+      else hidden++;
+      if (!special && ordinary++ >= COLOURS.length) smaller += p.bytes;
+      else if (p.bytes > 0) slices.push({ bytes: p.bytes, colour, row, name: p.name });
+    }
+    if (smaller > 0) {
+      const at = slices.findIndex(s => Object.values(SPECIAL).includes(s.colour));
+      slices.splice(at < 0 ? slices.length : at, 0, { bytes: smaller, colour: '#7a8294', row: null, name: 'Smaller items' });
+    }
+    let from = 0;
+    for (const s of slices) {
+      const share = s.bytes / sum;
+      const c = arc(from, share, s.colour);
+      from += share;
+      const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      title.textContent = s.name + ': ' + size(s.bytes);
+      c.append(title);
+      const light = on => {
+        c.classList.toggle('lit', on);
+        if (s.row) s.row.classList.toggle('lit', on);
+        $('ringTotal').textContent = size(on ? s.bytes : data.bytes);
+        $('ringCaption').textContent = on ? s.name : items(data.items);
+      };
+      for (const target of [c, s.row]) {
+        if (!target) continue;
+        target.addEventListener('mouseenter', () => light(true));
+        target.addEventListener('mouseleave', () => light(false));
+      }
+      if (s.row) c.addEventListener('click', () => s.row.click());
+      $('ring').append(c);
+    }
+    if (!slices.length) $('ring').append(arc(0, 1, '#333842'));
+    if (!rows.length) $('parts').append(element('p', { className: 'note', textContent: 'This folder is empty' }));
+    $('storageNote').textContent = 'Click a folder to look inside. Right-click, or use ⋯, to find or delete things.'
+      + (data.unreadable ? ' Some protected folders can\'t be read.' : '')
+      + (hidden ? ' ' + items(hidden) + ' smaller ones aren\'t listed.' : '');
+  }
+
+  function partRow(p, colour, sum) {
+    const real = p.kind === 'folder' || p.kind === 'file';
+    const share = sum > 0 ? 100 * p.bytes / sum : 0;
+    const more = element('span', { className: 'go', textContent: real ? '⋯' : '' });
+    const row = element('button', { type: 'button', className: 'part', title: p.name },
+      dot(colour),
+      element('span', { className: 'words' }, p.name,
+        p.kind === 'folder' || p.kind === 'trash' ? element('small', { textContent: 'Folder · ' + items(p.items) }) : null),
+      element('span', { className: 'right', textContent: size(p.bytes) }),
+      element('span', { className: 'share', textContent: share > 0 && share < 0.1 ? '<0.1%' : share.toFixed(1) + '%' }),
+      more);
+    const where = real ? join(chartData.path, p.name) : null;
+    const options = (x, y) => {
+      const show = () => {
+        const folder = chartData.path;
+        // Hidden things are only listed when hidden files are shown.
+        if (p.name.startsWith('.')) $('showHidden').checked = true;
+        closeStorage();
+        open(folder, p.name);
+      };
+      const list = [];
+      if (p.kind === 'folder') list.push(['Look inside', () => chart(where)]);
+      list.push(['Show in files', show], ['Download', () => download(where, p)], null,
+        ['Move to the TV\'s trash', () => remove(false, [where])],
+        ['Delete permanently', () => remove(true, [where])]);
+      showMenu(x, y, list);
+    };
+    row.onclick = event => {
+      if (real && (event.target === more || p.kind === 'file')) {
+        const at = more.getBoundingClientRect();
+        options(at.right, at.bottom);
+      } else if (p.kind === 'folder') chart(where);
+      else if (p.kind === 'trash') toast('Open the Trash on the TV to restore or empty it.');
+      else if (p.kind === 'system') toast('Apps, their data and Android itself can\'t be looked into from here. Manage apps in the TV\'s Settings.');
+    };
+    row.oncontextmenu = event => {
+      event.preventDefault();
+      if (real) options(event.clientX, event.clientY);
+    };
+    $('parts').append(row);
+    return row;
+  }
+
+  $('storageButton').onclick = () => {
+    if (path === null) return;
+    chartFolder = null;
+    chart(path);
+    $('storageClose').focus();
+  };
+  $('storageClose').onclick = closeStorage;
+  $('storageUp').onclick = () => chart(dirName(chartFolder));
+  $('storageAgain').onclick = () => {
+    chartData = null;
+    drawChart();
+    chart(chartFolder, true);
+  };
+  $('storageMode').onclick = () => {
+    chartTypes = !chartTypes;
+    drawChart();
+  };
+  $('storageShow').onclick = () => {
+    const folder = chartFolder;
+    closeStorage();
+    go(folder);
+  };
 
   // ---- Right-click menu
 
@@ -1169,6 +1523,7 @@
     if (event.key === 'Escape') {
       if (dialogOpen()) closeDialog(null);
       else if (!$('menu').classList.contains('hidden')) closeMenu();
+      else if (storageOpen()) closeStorage();
       else if (picture !== null) closeViewer();
       else if (event.target === $('filter')) {
         $('filter').value = '';
@@ -1181,6 +1536,14 @@
       return;
     }
     if (dialogOpen()) return;
+    // Keys must not reach the files hidden behind the chart.
+    if (storageOpen()) {
+      if (event.key === 'Backspace' && !$('storageUp').disabled) {
+        event.preventDefault();
+        $('storageUp').click();
+      }
+      return;
+    }
     if (picture !== null) {
       if (event.key === 'ArrowLeft') step(-1);
       if (event.key === 'ArrowRight') step(1);
@@ -1197,7 +1560,7 @@
     else if (control && key === 'x') toClipboard(true);
     else if (control && key === 'c') toClipboard(false);
     else if (control && key === 'v') paste(path);
-    else if (key === 'F5' && !control) refresh();
+    else if (key === 'F5' && !control) refresh(true);
     else if (control) used = false;
     else if (key === 'Delete') remove(event.shiftKey);
     else if (key === 'F2') { if (chosen.size === 1) rename(); }
@@ -1206,13 +1569,15 @@
       const e = view.find(x => x.name === cursor) || selection()[0];
       if (e) openEntry(e);
     } else if (key === ' ' && cursor !== null && field !== 'INPUT') pick(cursor, {}, true);
-    else if (['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(key) && view.length) {
+    else if ((['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(key)
+        || (icons && (key === 'ArrowLeft' || key === 'ArrowRight'))) && view.length) {
       let i = view.findIndex(e => e.name === cursor);
-      const page = 15;
+      const line = across();
+      const page = line * (icons ? 4 : 15);
       if (key === 'Home') i = 0;
       else if (key === 'End') i = view.length - 1;
       else if (i < 0) i = 0;
-      else i += { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[key];
+      else i += { ArrowDown: line, ArrowUp: -line, ArrowLeft: -1, ArrowRight: 1, PageDown: page, PageUp: -page }[key];
       i = Math.max(0, Math.min(view.length - 1, i));
       pick(view[i].name, { shiftKey: event.shiftKey }, false);
       reveal();
@@ -1226,6 +1591,8 @@
   });
 
   // ---- Start
+
+  setView(icons);
 
   (async function () {
     try {

@@ -31,12 +31,15 @@ import app.tvfiles.core.Loc;
 import app.tvfiles.core.LocalFs;
 import app.tvfiles.core.PathUtil;
 import app.tvfiles.core.Progress;
+import app.tvfiles.core.Sizes;
 import app.tvfiles.core.Sorter;
 import app.tvfiles.core.Trash;
+import app.tvfiles.core.Usage;
 import app.tvfiles.core.Virtual;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -553,11 +556,67 @@ final class PaneView extends LinearLayout {
         t.ascending = ascending;
         // While loading, only what has arrived so far can be sorted.
         List<Entry> items = new ArrayList<>(t.loading ? t.selection.items() : t.all);
-        items.sort(Sorter.comparator(t.sort, t.ascending));
+        order(t, items);
         if (!t.loading) t.all = items;
         t.selection.setItems(host.compare().filter(this, items));
         rebuild();
         files.refresh(true);
+    }
+
+    // ---- Folder sizes
+
+    /** What a folder in the list holds, when folder sizes are on and it has been measured. */
+    static Usage.Folder measured(Tab t, Entry e) {
+        if (!e.dir || e.link || !App.get().settings().folderSizes()) return null;
+        return App.get().sizes().get(e.at(t.loc));
+    }
+
+    /** An item's size, counting what is inside a measured folder. */
+    static long bytes(Tab t, Entry e) {
+        Usage.Folder f = measured(t, e);
+        return f != null ? f.bytes : e.size;
+    }
+
+    private static void order(Tab t, List<Entry> items) {
+        // Sizes are read once, as new results may arrive while sorting.
+        Map<Entry, Long> sizes = new IdentityHashMap<>();
+        if (t.sort == Sorter.Key.SIZE) for (Entry e : items) sizes.put(e, bytes(t, e));
+        items.sort(Sorter.comparator(t.sort, t.ascending, e -> sizes.get(e)));
+    }
+
+    /** Asks for the folders listed in a tab to be measured. */
+    private static void measure(Tab t) {
+        if (App.get().settings().folderSizes()) App.get().sizes().want(Sizes.folders(t.loc, t.all));
+    }
+
+    private static boolean measuring(Tab t) {
+        if (!App.get().settings().folderSizes()) return false;
+        for (Loc folder : Sizes.folders(t.loc, t.all)) if (!App.get().sizes().fresh(folder)) return true;
+        return false;
+    }
+
+    /** Some folder sizes have arrived. */
+    void sizesChanged() {
+        if (tabs.isEmpty() || !App.get().settings().folderSizes()) return;
+        Tab t = tab();
+        // Re-ordering waits for the last result, so that items don't keep moving about.
+        if (!t.loading && t.sort == Sorter.Key.SIZE && !renaming() && !measuring(t)) {
+            List<Entry> items = new ArrayList<>(t.all);
+            order(t, items);
+            if (!items.equals(t.all)) {
+                t.all = items;
+                t.selection.setItems(new ArrayList<>(host.compare().filter(this, items)));
+                files.refresh(false);
+            }
+        }
+        files.invalidate();
+        updateStatus();
+    }
+
+    /** Folder sizes have been turned on or off. */
+    void sizesToggled() {
+        measure(tab());
+        sort(tab().sort, tab().ascending);
     }
 
     void sortBy(Sorter.Key key) {
@@ -713,7 +772,7 @@ final class PaneView extends LinearLayout {
                     List<Entry> so = new ArrayList<>(all);
                     main.post(() -> {
                         if (generation != t.generation || !t.loading) return;
-                        so.sort(Sorter.comparator(t.sort, t.ascending));
+                        order(t, so);
                         t.selection.setItems(so);
                         t.note = "Searching… " + so.size() + " found";
                         if (tabs.contains(t) && tab() == t) {
@@ -742,11 +801,12 @@ final class PaneView extends LinearLayout {
         if (generation != t.generation) return;
         t.loading = false;
         t.error = problem;
-        items.sort(Sorter.comparator(t.sort, t.ascending));
+        order(t, items);
         t.all = items;
         t.selection.setItems(items);
         if (focus != null) t.selection.focus(focus);
         if (!tabs.contains(t) || tab() != t) return;
+        measure(t);
         files.refresh(focus != null);
         updateStatus();
         host.compare().changed();
@@ -772,7 +832,7 @@ final class PaneView extends LinearLayout {
         long bytes = 0;
         int selected = t.selection.count();
         for (int i = 0; i < t.selection.items().size(); i++) {
-            if (t.selection.isSelected(i)) bytes += t.selection.items().get(i).size;
+            if (t.selection.isSelected(i)) bytes += bytes(t, t.selection.items().get(i));
         }
         Entry at = t.selection.cursorEntry();
         int count = t.selection.items().size();
@@ -782,8 +842,10 @@ final class PaneView extends LinearLayout {
         } else if (!t.note.isEmpty()) {
             text = t.note;
         } else {
+            Usage.Folder inside = at == null ? null : measured(t, at);
             text = count + (count == 1 ? " item" : " items") + (at == null ? "" : "  •  " + at.title()
-                    + (at.dir ? "" : "  " + Format.size(at.size)));
+                    + (inside != null ? "  " + Format.folder(inside) : at.dir ? "" : "  " + Format.size(at.size)));
+            if (!t.loading && measuring(t)) text = "Measuring folders…  " + text;
         }
         status.setText(text);
         header.invalidate();

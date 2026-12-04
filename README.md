@@ -58,6 +58,10 @@ tabs-only view Tab does too.
   and SHA-256 checksums for checking BIOS and ROM files.
 - Compare panes: marks what is missing, newer or different between the two folders, can
   select it or show only differences. Files are judged by name, size and date.
+- Folder sizes (View menu or sidebar): icon and details views show how many items each folder
+  holds, subfolders included, and their size. Sorting by size then ranks folders too.
+- Storage usage: a ring chart and list of what is using a drive or folder, by folder or by kind
+  of file, with the trash and free space. Open folders, show items among the files or bin them.
 - Icons of chosen apps in the sidebar, and Quit.
 - ZIP and 7z extraction, including passwords and split `.7z.001` sets.
 - SMB 2/3 network shares, found on the network or typed in by server and share name.
@@ -68,7 +72,9 @@ tabs-only view Tab does too.
 Choose **Share to PC** in the sidebar and **Turn on**. On the computer, open the address the TV
 shows (for example `http://192.168.1.20:8080`) in Edge or Chrome and type the PIN. Nothing
 needs installing. You can upload files and folders (buttons or drag and drop), download them
-(several at once as a ZIP), make folders, rename, move, copy, extract and delete.
+(several at once as a ZIP), make folders, rename, move, copy, extract and delete. The page has
+details and icon views with thumbnails of pictures and videos, optional folder sizes and item
+counts, and the storage chart.
 
 It is off until you turn it on, makes a new PIN each time, and stops when you quit. Five wrong
 PINs pause sign-in for a minute; thirty close it until sharing is restarted. The connection is
@@ -87,9 +93,9 @@ can't be edited in place or dragged from the page into a Windows folder.
 
 ## Signing
 
-`app/sideload.keystore` (password `android`) is committed so every build can install over
-the previous one. Anyone with the repository can sign an update with it, so keep the
-repository private, or replace the key before sharing builds.
+Pushing a tag that starts with `v` builds an APK signed with the private release key, held in
+GitHub secrets. Download it as **signed-apk** under *Artifacts* in that tag's **Build APK** run.
+Other builds use a temporary debug key.
 
 ## Third-party libraries
 

@@ -126,6 +126,55 @@ footer { padding: 5px 12px; border-top: 1px solid var(--line); background: var(-
 #viewer .picture { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 8px; }
 #viewer img { max-width: 100%; max-height: 100%; object-fit: contain; }
 
+select { font: inherit; color: inherit; background: var(--raised); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+button[aria-pressed=true] { background: var(--chosen); border-color: var(--accent); }
+.name .contains { color: var(--dim); }
+
+/* Details view shows a name; icon view adds a picture above it and a line below. */
+.name .picture, .name .under { display: none; }
+table.icons { display: block; --cell: 160px; }
+.icons thead { display: none; }
+.icons tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--cell), 1fr)); gap: 8px; padding: 12px; }
+.icons tr { display: block; position: relative; border: 1px solid transparent; border-radius: 6px; padding: 6px; min-width: 0; }
+.icons tr.chosen { border-color: var(--accent); }
+.icons tbody tr.cursor { border-color: var(--text); }
+.icons tbody tr.cursor td { box-shadow: none; }
+.icons td { display: none; border: 0; padding: 0; }
+.icons td.tick { display: block; position: absolute; left: 8px; top: 6px; width: auto; z-index: 1; visibility: hidden; }
+.icons tr:hover td.tick, .icons tr.chosen td.tick { visibility: visible; }
+.icons td.name { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.icons .name > svg { display: none; }
+.icons .name .picture { display: flex; align-items: center; justify-content: center; width: 100%; height: calc(var(--cell) * .68); margin-bottom: 4px; }
+.icons .name .picture svg { width: 80%; height: 80%; margin: 0; }
+.icons .name .picture img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px; }
+.icons .name .label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.icons .name .under { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--dim); font-size: 12px; }
+
+#storage { position: fixed; inset: 0; z-index: 35; background: var(--back); display: flex; flex-direction: column; }
+#storage .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#storage .bar strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 120px; }
+#storage .body { flex: 1; display: flex; min-height: 0; gap: 16px; padding: 16px; }
+.chart { flex: 2; position: relative; min-width: 0; }
+#ring { position: absolute; inset: 0; width: 100%; height: 100%; }
+#ring circle { fill: none; stroke-width: 26; cursor: pointer; }
+#ring circle.lit { stroke-width: 34; }
+.chart .middle { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; text-align: center; }
+#ringTotal { font-size: clamp(18px, 3vw, 34px); }
+#ringCaption { color: var(--dim); max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#parts { flex: 3; overflow: auto; min-width: 0; }
+.part { display: grid; grid-template-columns: 14px 1fr 90px 60px auto; gap: 10px; align-items: center; width: 100%; text-align: left; background: none; border-color: transparent; padding: 7px 10px; }
+.part.lit { background: var(--raised); }
+.part > svg { width: 14px; height: 14px; }
+.part .words { overflow: hidden; text-overflow: ellipsis; }
+.part small { display: block; color: var(--dim); }
+.part .share { color: var(--dim); text-align: right; }
+.part .go { color: var(--accent); min-width: 4em; text-align: right; }
+@media (max-width: 760px) {
+  #storage .body { flex-direction: column; }
+  .part { grid-template-columns: 14px 1fr 70px; }
+  .part .share, .part .go { display: none; }
+}
+
 @media (max-width: 760px) {
   #drives { width: 130px; }
   .type, .when, td:nth-child(4), td:nth-child(5) { display: none; }

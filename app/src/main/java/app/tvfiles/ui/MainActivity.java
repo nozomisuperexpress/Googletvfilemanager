@@ -292,8 +292,31 @@ public final class MainActivity extends Activity {
                 "panes", list, "single", single || singleAfterCompare)));
     }
 
+    /** Folder sizes arrive one by one; the screen takes them a few at a time. */
+    private boolean sizesWaiting;
+    private final Runnable showSizes = () -> {
+        sizesWaiting = false;
+        for (PaneView p : panes) p.sizesChanged();
+    };
+
+    private void sizesArrived() {
+        handler.post(() -> {
+            if (sizesWaiting) return;
+            sizesWaiting = true;
+            handler.postDelayed(showSizes, 250);
+        });
+    }
+
+    void toggleFolderSizes() {
+        boolean on = !App.get().settings().folderSizes();
+        App.get().settings().setFolderSizes(on);
+        if (!on) App.get().sizes().stop();
+        for (PaneView p : panes) p.sizesToggled();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        App.get().sizes().setListener(this::sizesArrived);
         reloadBoth();
         // Apps may have been installed or removed meanwhile.
         sidebar.appsChanged();
@@ -304,6 +327,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         handler.removeCallbacks(tick);
+        App.get().sizes().setListener(null);
         dragCancel();
         save();
         super.onPause();
@@ -430,6 +454,7 @@ public final class MainActivity extends Activity {
 
     void reloadBoth() {
         thumbs.forgetFailures();
+        App.get().sizes().invalidate();
         for (PaneView p : panes) p.reload();
         sidebar.refreshSpace();
     }
